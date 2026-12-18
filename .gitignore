@@ -1,0 +1,26 @@
+# Environment and credentials
+.env*
+*.key
+service-account*.json
+credentials/
+*.b64
+
+# Test artifacts and raw workflow exports
+teste.*
+workflows/*raw*.json
+
+# Runtime/build output
+*.log
+node_modules/
+.DS_Store
+
+# Database dumps and backups
+dump/
+dumps/
+backup/
+backups/
+*.dump
+*.sql.gz
+
+# Keep documentation image assets trackable:
+# docs/images/
