@@ -78,8 +78,9 @@ Configurações variáveis, incluindo `calendar_id`, fuso, duração/buffer de s
 ## AppSec e limites de segurança
 
 - `n8n_app` tem privilégio mínimo: não é SUPERUSER nem tem BYPASSRLS; queries SQL usam parâmetros `$1`, `$2`, etc. Nunca interpolar expressões `{{ }}` dentro do SQL.
-- RLS protege o acesso direto sujeito às policies em `client_config` e `messages_log` com `current_setting('app.current_tenant', true)::uuid`. As funções `SECURITY DEFINER` têm `search_path` fixo `app, public`, mas executam com privilégios do owner e não ficam automaticamente limitadas pelas policies RLS.
-- `n8n_app` é um principal de confiança para `EXECUTE`: as funções aceitam `p_client_id` e não validam a autorização do tenant internamente. `appointments` não tem RLS; embora `n8n_app` não tenha grants diretos nessa tabela, `create_appointment` é uma via `SECURITY DEFINER`. Consulte o limite e o hardening futuro em [docs/SECURITY.md](docs/SECURITY.md).
+- RLS protege o acesso direto sujeito às policies em `client_config`, `messages_log` e `appointments` com `current_setting('app.current_tenant', true)::uuid`. `clients` permanece sem RLS para permitir o lookup inicial da sessão. As funções `SECURITY DEFINER` têm `search_path` fixo `app, public`, mas executam com privilégios do owner e não ficam automaticamente limitadas pelas policies RLS.
+- `n8n_app` é um principal de confiança para `EXECUTE`: as funções aceitam `p_client_id` e não validam a autorização do tenant internamente. Embora `n8n_app` não tenha grants diretos em `appointments`, `create_appointment` é uma via `SECURITY DEFINER`; consulte esse limite em [docs/SECURITY.md](docs/SECURITY.md).
+- O índice único parcial `idx_no_double_booking` impede dois agendamentos `scheduled` do mesmo cliente com o mesmo `start_time` e permite reutilizar horários cancelados. Ele não impede sobreposição entre horários iniciais diferentes.
 - O lookup de sessão para em caso de erro; Redis é melhor esforço e pode continuar no ramo de saída regular se indisponível. A restrição UNIQUE de mensagens é uma defesa de persistência adicional quando a gravação for integrada.
 - O LLM não escolhe `calendar_id`; o fluxo obtém o valor persistido no tenant. Credenciais de Service Account devem ser mantidas no gerenciador de credenciais, nunca neste repositório.
 - A implantação preserva áudio e processamento na infraestrutura própria, contribuindo para soberania de dados e controles LGPD, mas não substitui análise jurídica, política de retenção ou controles de acesso operacionais.
@@ -95,7 +96,7 @@ O schema `app` contém **exatamente quatro tabelas**:
 | `clients` | `id uuid PK DEFAULT gen_random_uuid()`, `name text NOT NULL`, `waha_session text NOT NULL UNIQUE`, `waha_base_url text NOT NULL`, `is_active boolean NOT NULL DEFAULT true`, `plan text NOT NULL DEFAULT 'basic'`, `created_at timestamptz NOT NULL DEFAULT now()`. Sem RLS para permitir o lookup inicial da sessão. |
 | `client_config` | `client_id uuid PK FK→clients(id) ON DELETE CASCADE`, `system_prompt text NOT NULL`, `llm_provider text NOT NULL DEFAULT 'groq'`, `llm_model text NOT NULL DEFAULT 'openai/gpt-oss-20b'`, `tts_voice text NOT NULL DEFAULT 'pf_dora'`, `respond_in_audio boolean NOT NULL DEFAULT false`, `memory_window int NOT NULL DEFAULT 12`, `settings jsonb NOT NULL DEFAULT '{}'::jsonb`. RLS `tenant_config`. |
 | `messages_log` | `id bigserial PK`, `client_id uuid NOT NULL FK→clients(id)`, `session text`, `chat_id text`, `msg_id text`, `direction text CHECK ('in','out')`, `kind text CHECK ('text','audio','call')`, `payload jsonb`, `created_at timestamptz DEFAULT now()`. UNIQUE `(client_id, session, msg_id)`, índice `(client_id, chat_id)` e RLS `tenant_log`. |
-| `appointments` | `id uuid PK DEFAULT gen_random_uuid()`, `client_id uuid NOT NULL FK→clients(id)`, `calendar_event_id text`, `calendar_id text NOT NULL`, `patient_name text NOT NULL`, `patient_phone text NOT NULL`, `service text`, `start_time timestamptz NOT NULL`, `end_time timestamptz NOT NULL`, `status text NOT NULL DEFAULT 'scheduled' CHECK ('scheduled','cancelled','completed','no_show')`, `source_msg_id text`, `created_at timestamptz`, `updated_at timestamptz`; índice `(client_id, start_time)`. |
+| `appointments` | `id uuid PK DEFAULT gen_random_uuid()`, `client_id uuid NOT NULL FK→clients(id)`, `calendar_event_id text`, `calendar_id text NOT NULL`, `patient_name text NOT NULL`, `patient_phone text NOT NULL`, `service text`, `start_time timestamptz NOT NULL`, `end_time timestamptz NOT NULL`, `status text NOT NULL DEFAULT 'scheduled' CHECK ('scheduled','cancelled','completed','no_show')`, `source_msg_id text`, `created_at timestamptz`, `updated_at timestamptz`; RLS `tenant_appointments`; índice único parcial `idx_no_double_booking` em `(client_id, start_time)` para `status = 'scheduled'`. |
 
 A sequence associada é `app.messages_log_id_seq`. Há duas funções `SECURITY DEFINER` com `SET search_path = app, public`:
 
@@ -122,7 +123,7 @@ O arquivo [database/03_seed_example.sql](database/03_seed_example.sql) é um exe
 - `calendar_id` com caracteres como `@` precisa ser codificado com `encodeURIComponent` quando compõe uma URL.
 - `SET LOCAL` não permanece entre nodes/conexões do n8n; as funções `SECURITY DEFINER` com `search_path` explícito são o mecanismo usado para operações privilegiadas controladas.
 - Um espaço invisível no nome do campo binário (`" data"`) impediu a transcrição; o campo correto é `data`.
-- Whisper + Kokoro + n8n chegaram a cerca de 3,8 GB de RAM no pico observado. Swap e limites de memória dos containers devem ser planejados antes de escalar.
+- Whisper + Kokoro + n8n chegaram a cerca de 3,8 GB de RAM no pico observado. A VPS agora tem swapfile de 4 GiB persistente; limites de memória dos containers e monitoramento seguem necessários antes de escalar.
 
 ## Status atual e roadmap P1
 
@@ -134,10 +135,12 @@ O arquivo [database/03_seed_example.sql](database/03_seed_example.sql) é um exe
 | Calls App | Rejeição e aviso por texto implementados e validados |
 | Tools Calendar com Service Account e criação real de evento | Implementado e validado |
 | Schema: quatro tabelas e duas funções | Implementado e validado |
+| RLS em `client_config`, `messages_log` e `appointments`; anti-duplicidade por início | Implementado e validado em produção |
+| VPS: 3,8 GiB de RAM e swap de 4 GiB persistente | Configurado, ativo e validado |
 | Persistência automática de mensagens e agendamentos no banco | **P1 — ainda não integrada ao workflow** |
 | Volume persistente WAHA `/app/.media` | P1 |
 | HMAC/segredo no webhook, Error Workflow global, backups | P1 |
-| Rotação da senha de `n8n_app`, painel de onboarding, swap/limites RAM VPS | P1 |
+| Rotação da senha de `n8n_app`, painel de onboarding e limites de recursos dos containers | P1 |
 
 ## Evidências visuais
 
@@ -148,70 +151,86 @@ Todas as figuras visuais deste documento foram adicionadas em docs/images/ com o
 ![Figura 1 — Visão geral da arquitetura n8n](docs/images/01-arquitetura-n8n-overview.png)
 
 **Legenda técnica — Figura 1.**
-A captura deve demonstrar a composição do serviço self-hosted e o fluxo principal do workflow.<br>
-Deve evidenciar as integrações entre WAHA, n8n, PostgreSQL, Redis, Speaches, Groq e Google Calendar.<br>
-O diagrama contextualiza os limites entre entrada WhatsApp, processamento e resposta ao usuário.<br>
-Não implica que Queue Mode ou persistência automática de logs já estejam ativos.
+A captura apresenta o workflow self-hosted e suas integrações entre WAHA, n8n, PostgreSQL, Redis, Speaches, Groq e Google Calendar.<br>
+Ela evidencia os limites entre a entrada WhatsApp, o processamento e a resposta ao usuário.<br>
+Queue Mode e persistência automática de logs permanecem fora do escopo desta evidência.
 
 ### Figura 2 — Lookup e contexto multi-tenant
 
 ![Figura 2 — Lookup da sessão e contexto multi-tenant](docs/images/02-lookup-multitenant-contexto.png)
 
 **Legenda técnica — Figura 2.**
-A captura deve mostrar a resolução da sessão WAHA para um cliente ativo antes do processamento.<br>
-O resultado alimenta configuração e contexto da execução a partir de `client_id`.<br>
-O lookup inicial de `clients` precede a política RLS por desenho, pois ainda não há tenant definido.<br>
-Falhas de lookup encerram o fluxo, evitando continuar sem identidade de cliente validada.
+A captura mostra a resolução da sessão WAHA para um cliente ativo antes do processamento e o uso de `client_id` para carregar configuração e contexto.<br>
+O lookup inicial de `clients` precede as policies RLS porque ainda não há tenant definido.<br>
+Falhas de lookup encerram o fluxo sem processar uma identidade não validada.
 
 ### Figura 3 — Idempotência Redis e memória isolada
 
 ![Figura 3 — Deduplicação Redis e memória por tenant](docs/images/03-redis-idempotencia-memoria.png)
 
 **Legenda técnica — Figura 3.**
-A captura deve evidenciar o incremento Redis por tenant, sessão e identificador da mensagem.<br>
-O TTL de 86400 segundos delimita a janela de deduplicação operacional.<br>
-A chave de memória PostgreSQL composta por `client_id:chatId` separa o histórico de cada cliente.<br>
-A restrição UNIQUE de `messages_log` é uma salvaguarda do banco quando a gravação P1 for integrada.
+A captura evidencia o incremento Redis por tenant, sessão e identificador da mensagem e o TTL operacional de 86400 segundos.<br>
+A chave de memória PostgreSQL `client_id:chatId` separa o histórico de cada cliente.<br>
+A restrição UNIQUE de `messages_log` complementa a deduplicação quando a gravação P1 for integrada.
 
 ### Figura 4 — Agente, tools e voz
 
 ![Figura 4 — Agente de IA, ferramentas e processamento de voz](docs/images/04-agente-ia-tools-voz.png)
 
 **Legenda técnica — Figura 4.**
-A captura deve apresentar o agente LangChain, modelo Groq configurado por tenant e prompt dinâmico.<br>
+A captura apresenta o agente LangChain, o modelo Groq configurado por tenant e o prompt dinâmico.<br>
 As tools de disponibilidade e criação de agendamento conectam o agente ao Google Calendar.<br>
-O pipeline de áudio usa Speaches local para STT/TTS; a preferência de resposta em voz é configurável.<br>
-O `calendar_id` é obtido da configuração persistida e não é escolhido pelo modelo.
+O pipeline usa Speaches local para STT/TTS, com preferência de resposta em voz configurável.<br>
+O `calendar_id` vem da configuração persistida e não é escolhido pelo modelo.
 
-### Figura 5 — Auditoria do banco e políticas RLS
+### Figura 5 — Baseline anterior de políticas RLS
 
-![Figura 5 — Auditoria do schema e políticas RLS](docs/images/05-auditoria-banco-rls.png)
+![Figura 5 — Estado do schema antes do hardening de appointments](docs/images/05-auditoria-banco-rls.png)
 
 **Legenda técnica — Figura 5.**
-A captura deve mostrar as tabelas do schema `app`, as políticas tenant-scoped e as funções controladas.<br>
-`client_config` e `messages_log` aplicam RLS com o tenant corrente; `clients` fica sem RLS intencionalmente.<br>
-O papel `n8n_app` não possui SUPERUSER nem BYPASSRLS.<br>
-O artefato deve ocultar credenciais, dados pessoais e quaisquer identificadores reais.
+A captura registra o baseline anterior à ativação de RLS em `appointments`: `client_config` e `messages_log` já estavam protegidas, enquanto `clients` e `appointments` apareciam sem RLS.<br>
+Ela documenta o estado histórico do schema; o estado atual após o hardening está descrito na Figura 9.<br>
+O artefato publicado apresenta metadados do schema sem credenciais ou dados pessoais.
 
-### Figura 6 — Segunda evidência de auditoria do banco
+### Figura 6 — Policies e grants no baseline anterior
 
-![Figura 6 — Evidência complementar de auditoria do banco](docs/images/05.01-auditoria-banco-rls.png)
+![Figura 6 — Policies e grants antes do hardening de appointments](docs/images/05.01-auditoria-banco-rls.png)
 
 **Legenda técnica — Figura 6.**
-A captura complementar deve documentar grants mínimos, constraints e/ou a definição segura das funções.<br>
-`get_client_config` e `create_appointment` usam `SECURITY DEFINER` com `search_path` explícito.<br>
-A imagem deve ser sanitizada e não deve expor senha, connection string ou dados de clientes.<br>
-Gravação automática pelo workflow permanece P1, mesmo com a estrutura do banco definida.
+A captura documenta as policies `tenant_config` e `tenant_log` e os roles antes da ativação da policy de `appointments`.<br>
+Ela complementa o baseline da Figura 5; a configuração atual inclui também `tenant_appointments`, conforme os comandos registrados na Figura 9.<br>
+A imagem publicada está sanitizada e contém apenas informações de roles e policies.
 
-### Figura 7 — Resultado no WhatsApp e Calendar
+### Figura 7 — Execução do workflow e validação ponta a ponta
 
-![Figura 7 — Resultado de atendimento WhatsApp e Google Calendar](docs/images/06-resultado-whatsapp-calendar.png)
+![Figura 7 — Execução bem-sucedida do workflow multimodal](docs/images/06-resultado-whatsapp-calendar.png)
 
 **Legenda técnica — Figura 7.**
-A captura deve demonstrar o resultado de uma interação de atendimento e o evento correspondente no Calendar.<br>
-A criação real do evento via Service Account foi validada; isso não comprova gravação automática em `appointments`.<br>
-Texto/voz e o evento visualizado devem usar dados demonstrativos ou ser devidamente anonimizados.<br>
-Remover nomes, telefones, URLs privadas, tokens e identificadores de conta antes de publicar a imagem.
+A captura registra uma execução bem-sucedida do workflow e suas zonas de processamento.<br>
+A validação real em produção confirmou entrada por texto e áudio, fallback gracioso da IA sem perda de contexto, resposta sintetizada em voz e criação de evento no Google Calendar via Service Account.<br>
+O escopo visual desta figura é a execução do workflow; os resultados de conversa e Calendar estão descritos na validação de ponta a ponta abaixo.<br>
+A imagem publicada está sanitizada para preservar nomes, telefones, URLs privadas, tokens e identificadores de conta.
+
+### Figura 8 — Swap e capacidade da VPS
+
+![Figura 8 — Swap de 4 GiB configurado e ativo na VPS](docs/images/07-configuracao_blindagem-servidor.png)
+
+**Legenda técnica — Figura 8.**
+A captura registra a criação do swapfile de 4 GiB, permissões restritas, ativação do swap e persistência configurada em `/etc/fstab`.<br>
+O comando `free -h` confirma 3,8 GiB de RAM e 4,0 GiB de swap disponíveis no momento da captura.<br>
+Essa reserva reduz a pressão de memória durante picos de Whisper + Kokoro; limites de recursos e monitoramento continuam necessários para gerenciar risco de OOM.
+
+### Figura 9 — Comandos de hardening de appointments
+
+![Figura 9 — Comandos de hardening de app.appointments](docs/images/08-blindagem-do-banco_de_dados.png)
+
+**Legenda técnica — Figura 9.**
+A captura registra a auditoria de baseline, com RLS desativado e nenhuma policy/índice antes das alterações, e a execução bem-sucedida dos comandos que ativam RLS, criam `tenant_appointments` e `idx_no_double_booking`.<br>
+A validação posterior em produção confirmou RLS e índice ativos; os valores `false` e `0` registram o baseline anterior à aplicação.
+
+### Validação de resiliência em produção
+
+O teste de ponta a ponta foi validado em produção: mensagens de texto e áudio percorrem o workflow; a IA usa fallback gracioso durante pico de taxa sem perder contexto; o sistema envia resposta sintetizada em voz e cria o evento no Google Calendar via Service Account. A gravação automática desse atendimento em `messages_log` e `appointments` continua fora do workflow e permanece P1.
 
 ## Credenciais e contribuição
 

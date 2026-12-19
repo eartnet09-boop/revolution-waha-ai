@@ -31,6 +31,8 @@ O node Redis está configurado com `onError: continueRegularOutput`: indisponibi
 
 **Limite conhecido:** o schema e a constraint existem, mas a gravação automática de eventos em `messages_log` e de agendamentos em `appointments` ainda não foi ligada ao workflow (P1).
 
+**Concorrência de agenda:** `idx_no_double_booking` é um índice único parcial em `(client_id, start_time)` para linhas com `status = 'scheduled'`. O PostgreSQL rejeita atomicamente duas gravações concorrentes com o mesmo cliente e horário inicial; após cancelamento, o horário pode ser reutilizado. O índice não detecta intervalos que se sobrepõem quando os horários iniciais são diferentes.
+
 ## Pipeline de voz
 
 ```mermaid
@@ -94,7 +96,7 @@ sequenceDiagram
 
 ## PostgreSQL, RLS e pooling
 
-`n8n_app` não é SUPERUSER e não tem BYPASSRLS. Recebe `USAGE` no schema, `SELECT` nas tabelas necessárias, `SELECT/INSERT` em `messages_log`, uso/leitura da sequence e `EXECUTE` nas funções expostas. `client_config` e `messages_log` têm RLS. A tabela `clients` não tem RLS deliberadamente porque o primeiro lookup precisa encontrar o tenant a partir da sessão WAHA, antes de definir contexto.
+`n8n_app` não é SUPERUSER e não tem BYPASSRLS. Recebe `USAGE` no schema, `SELECT` nas tabelas necessárias, `SELECT/INSERT` em `messages_log`, uso/leitura da sequence e `EXECUTE` nas funções expostas. `client_config`, `messages_log` e `appointments` têm RLS com policies tenant-scoped. A tabela `clients` não tem RLS deliberadamente porque o primeiro lookup precisa encontrar o tenant a partir da sessão WAHA, antes de definir contexto.
 
 As policies comparam `client_id` com `current_setting('app.current_tenant', true)::uuid`. `SET LOCAL` não atravessa nodes que podem usar conexões diferentes do pool n8n; depender disso para uma sessão longa seria incorreto. Operações privilegiadas de configuração/agendamento são encapsuladas nas funções `SECURITY DEFINER` com `SET search_path = app, public` e grants explícitos. O caminho fixo reduz o risco de resolução de objeto em schema não confiável. Não habilitar `FORCE ROW LEVEL SECURITY` neste desenho sem rever o owner e o comportamento de bypass da função: o owner precisa executar a função controlada sem bloquear a operação nas tabelas protegidas.
 
@@ -102,10 +104,10 @@ As policies comparam `client_id` com `current_setting('app.current_tenant', true
 
 `SECURITY DEFINER` executa com os privilégios do owner da função; por isso, as policies RLS não limitam automaticamente as leituras/escritas feitas pela função. RLS fail-closed descreve o acesso direto de `n8n_app` quando esse acesso está sujeito às policies e o contexto de tenant está ausente ou não corresponde; não é uma garantia aplicada às chamadas das funções definer.
 
-As definições atuais de `app.get_client_config` e `app.create_appointment` recebem `p_client_id`, mas não validam dentro da função que o chamador está autorizado para esse tenant. Portanto, `n8n_app`, que recebeu `EXECUTE`, deve ser tratado como principal de confiança para escolher os argumentos dessas chamadas. `appointments` não tem RLS no schema fornecido; `n8n_app` não possui grants diretos nessa tabela, mas `app.create_appointment` é uma via `SECURITY DEFINER` que insere nela. Este é um limite de segurança real, não isolamento automático garantido pela policy.
+As definições atuais de `app.get_client_config` e `app.create_appointment` recebem `p_client_id`, mas não validam dentro da função que o chamador está autorizado para esse tenant. Portanto, `n8n_app`, que recebeu `EXECUTE`, deve ser tratado como principal de confiança para escolher os argumentos dessas chamadas. `n8n_app` não possui grants diretos em `appointments`, que tem RLS para acesso direto; ainda assim, `app.create_appointment` é uma via `SECURITY DEFINER` que insere nela e não valida a autorização do tenant. Este é um limite de segurança real, não isolamento automático garantido pela policy.
 
-Como hardening futuro, revisar a autorização tenant-aware dentro das funções e a política de acesso a `appointments`, além do owner/grants, e testar chamadas diretas com IDs de outro tenant. Nenhuma validação adicional nem RLS em `appointments` é implantada por esta documentação.
+Como hardening futuro, revisar a autorização tenant-aware dentro das funções e o owner/grants, e testar chamadas diretas com IDs de outro tenant. O RLS de `appointments` e o índice único parcial contra horários iniciais duplicados já estão ativos; o índice não substitui validação de sobreposição de intervalos nem autorização interna às funções.
 
 ## Recursos e limites
 
-Speaches local (Whisper + Kokoro), n8n e WAHA consumiram em conjunto cerca de 3,8 GB de RAM no pico observado. Em produção, dimensionar VPS, swap e limites de container; medir latência e concorrência antes de aumentar workers. Redis está disponível e permite futura migração a n8n Queue Mode, mas isso requer configuração e validação adicionais.
+Speaches local (Whisper + Kokoro), n8n e WAHA consumiram em conjunto cerca de 3,8 GB de RAM no pico observado. A VPS dispõe de 3,8 GiB de RAM física e swapfile de 4 GiB com permissões restritas, ativação e persistência em `/etc/fstab`; a captura de produção confirma 4,0 GiB de swap disponível. O swap reduz a pressão de memória e a probabilidade de o OOM Killer interromper PostgreSQL ou o orquestrador durante picos simultâneos, mas é mais lento que RAM e não substitui monitoramento, limites de container nem medição de latência e concorrência antes de aumentar workers. Redis está disponível e permite futura migração a n8n Queue Mode, mas isso requer configuração e validação adicionais.

@@ -12,8 +12,11 @@ GRANT SELECT ON TABLE app.clients, app.client_config TO n8n_app;
 GRANT SELECT, INSERT ON TABLE app.messages_log TO n8n_app;
 GRANT USAGE, SELECT ON SEQUENCE app.messages_log_id_seq TO n8n_app;
 
+-- Policies tenant-scoped: sem app.current_tenant, o predicado não autoriza linhas.
+-- app.clients permanece sem RLS para permitir o lookup inicial da sessão WAHA.
 ALTER TABLE app.client_config ENABLE ROW LEVEL SECURITY;
 ALTER TABLE app.messages_log ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app.appointments ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS tenant_config ON app.client_config;
 CREATE POLICY tenant_config ON app.client_config
@@ -26,6 +29,18 @@ CREATE POLICY tenant_log ON app.messages_log
     FOR ALL TO n8n_app
     USING (client_id = current_setting('app.current_tenant', true)::uuid)
     WITH CHECK (client_id = current_setting('app.current_tenant', true)::uuid);
+
+DROP POLICY IF EXISTS tenant_appointments ON app.appointments;
+CREATE POLICY tenant_appointments ON app.appointments
+    FOR ALL TO n8n_app
+    USING (client_id = current_setting('app.current_tenant', true)::uuid)
+    WITH CHECK (client_id = current_setting('app.current_tenant', true)::uuid);
+
+-- Impede dois agendamentos ativos do mesmo cliente no mesmo horário inicial.
+-- Horários cancelados podem ser reutilizados.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_no_double_booking
+    ON app.appointments (client_id, start_time)
+    WHERE status = 'scheduled';
 
 CREATE OR REPLACE FUNCTION app.get_client_config(p_client_id uuid)
 RETURNS TABLE (
