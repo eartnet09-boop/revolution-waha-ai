@@ -141,7 +141,7 @@ O arquivo [database/03_seed_example.sql](database/03_seed_example.sql) é um exe
 
 ## Evidências visuais
 
-As capturas serão adicionadas em docs/images/ com os nomes acima. Os caminhos abaixo são as referências previstas; **as imagens ainda não estão presentes neste checkout**.
+Todas as figuras visuais deste documento foram adicionadas em docs/images/ com os nomes referenciados abaixo.
 
 ### Figura 1 — Arquitetura geral n8n e integrações
 
