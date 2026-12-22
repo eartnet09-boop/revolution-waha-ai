@@ -1,9 +1,9 @@
 # Revolution WAHA AI
 
 
-> **Executive Summary (English)** — A self-hosted, data-driven SaaS platform for multimodal WhatsApp customer service. One n8n workflow routes multiple tenant sessions through PostgreSQL-backed configuration, Redis idempotency, local speech services, Groq and Google Calendar. Tenant-scoped policies, least-privilege database access and service-account credentials support an auditable deployment model.
+> **Executive Summary (English)** — A self-hosted, data-driven SaaS platform for multimodal WhatsApp customer service. One n8n workflow routes multiple tenant sessions through PostgreSQL-backed configuration, Redis idempotency and ephemeral chat memory, local speech services, Google Gemini Flash and Google Calendar. Tenant-scoped policies, least-privilege database access and service-account credentials support an auditable deployment model.
 
-[![DevSecOps CI](https://shields.io)](https://github.com)
+[![DevSecOps CI](https://img.shields.io/badge/DevSecOps_CI-GitHub_Actions-2EA44F?logo=githubactions&logoColor=white)](https://github.com/eartnet09-boop/revolution-waha-ai/actions/workflows/devsecops-ci.yml)
 [![n8n 2.21.0](https://img.shields.io/badge/n8n-2.21.0-EA4B71)](#stack)
 [![WAHA Core 2026.11.1](https://img.shields.io/badge/WAHA_Core-2026.11.1-25D366)](#stack)
 [![Speaches](https://img.shields.io/badge/Speaches-self--hosted-5B6E9E)](#stack)
@@ -28,7 +28,7 @@ flowchart LR
     N8N -->|lookup da sessão| PG[(PostgreSQL 16<br/>app)]
     N8N -->|deduplicação e fila| R[(Redis 7)]
     N8N -->|STT / TTS local| SP[Speaches]
-    N8N -->|modelo de linguagem| G[Groq]
+    N8N -->|Gemini Flash| G[Google Gemini]
     N8N -->|tools de agenda| GC[Google Calendar API v3]
     PG -.->|configuração do tenant| N8N
     N8N -->|texto ou voz| WH
@@ -52,12 +52,12 @@ flowchart LR
 | Entrada/saída WhatsApp | WAHA Core 2026.11.1 WEBJS | Sessões, eventos e envio de texto/voz |
 | Persistência operacional | `n8n-main-db` | Banco de apoio do n8n |
 | Dados da aplicação | PostgreSQL 16, `postgres-db`, `automation_db`, schema `app` | Tenants, configuração, logs e agendamentos |
-| Estado efêmero | Redis 7 (`redis-queue`) | Deduplicação e infraestrutura para Queue Mode |
+| Estado efêmero | Redis 7 (`redis-queue`) | Deduplicação e memória conversacional isolada com TTL de 24 horas |
 | Áudio local | Speaches em `http://speaches:8000` | STT Whisper e TTS Kokoro |
-| LLM | Groq, `openai/gpt-oss-20b` | Respostas conversacionais, modelo definido por tenant |
+| LLM | Google Gemini Flash | Respostas conversacionais e Function Calling nativo; saída limitada a 600 tokens |
 | Agenda | Google Calendar API v3 | Disponibilidade e criação de eventos via Service Account |
 
-## Workflow: nove zonas funcionais
+## Workflow: zonas funcionais
 
 O workflow **`01 - WAHA Assistente Multimodal (Núcleo)`** organiza o processamento em zonas visuais:
 
@@ -65,11 +65,13 @@ O workflow **`01 - WAHA Assistente Multimodal (Núcleo)`** organiza o processame
 2. **Cinza — Roteamento de evento.** Classifica áudio quando há `message.any`, mídia e MIME de áudio; chamada por `call.received`; texto quando há `message.any`, sem mídia e com texto não vazio após trim. Eventos restantes não seguem para resposta.
 3. **Roxa — Transcrição.** Baixa a mídia autenticada do WAHA, com timeout/retries e saída de erro, e envia o binário `data` em multipart para Speaches `/v1/audio/transcriptions`, modelo `Systran/faster-whisper-base`, idioma `pt`, JSON e timeout de 120 segundos.
 4. **Roxa — Unificação de entrada.** Converte texto ou transcrição em `mensagem` e define `origem: audio|texto`; sinaliza digitação no WAHA.
-5. **Verde — Agente de IA e tools.** LangChain Agent recebe mensagem, prompt dinâmico e contexto de tenant/data. Groq usa o modelo configurado no banco. Memória PostgreSQL usa chave `client_id:chatId` e janela configurada. As tools `verificar_disponibilidade` e `criar_agendamento` acessam Google Calendar; o `calendar_id` vem sempre do banco, nunca do modelo.
-6. **Amarela — Decisão e envio de resposta.** Apenas entrada de áudio com `respond_in_audio=true` usa TTS Speaches Kokoro, extrai MP3 em Base64 e chama WAHA `sendVoice` com `convert: true`. Os demais casos enviam `sendText`. Endpoints usam o `waha_base_url` contextual.
-7. **Fallback de áudio.** Em falha na transcrição/fluxo de áudio, envia aviso amigável em texto.
-8. **Fallback do agente.** Em falha do agente, envia aviso amigável ao usuário em vez de resposta técnica bruta.
-9. **Calls App.** Rejeita chamadas recebidas e envia mensagem explicando que o atendimento ocorre por texto/áudio.
+5. **[CORE] Calendário de Referência.** Pré-processa datas relativas usando o fuso `America/Sao_Paulo` e acrescenta uma referência temporal determinística ao contexto, sem chamadas extras de API.
+6. **Verde — Agente de IA e tools.** LangChain Agent recebe mensagem, prompt dinâmico e contexto do tenant. O motor principal é Google Gemini Flash com Function Calling nativo e saída limitada a `maxTokens = 600`. Redis Chat Memory mantém o histórico na chave `mem:<client_id>:<chat_id>` com TTL de 86400 segundos. As tools `verificar_disponibilidade` e `criar_agendamento` acessam Google Calendar; o `calendar_id` vem sempre do banco, nunca do modelo.
+7. **[CORE] Sanitizar Saída.** Nó determinístico em JavaScript puro, entre o agente e os canais de saída, que remove texto de tool calls (`Calling ... with input: {...}`) e JSON bruto; conteúdo não seguro recebe uma resposta de contingência.
+8. **Amarela — Decisão e envio de resposta.** Apenas entrada de áudio com `respond_in_audio=true` usa TTS Speaches Kokoro, extrai MP3 em Base64 e chama WAHA `sendVoice` com `convert: true`. Os demais casos enviam `sendText`. Ambos recebem a saída sanitizada; endpoints usam o `waha_base_url` contextual.
+9. **Fallback de áudio.** Em falha na transcrição/fluxo de áudio, envia aviso amigável em texto.
+10. **Fallback do agente.** Em falha do agente, envia aviso amigável ao usuário em vez de resposta técnica bruta.
+11. **Calls App.** Rejeita chamadas recebidas e envia mensagem explicando que o atendimento ocorre por texto/áudio.
 
 ## Escalabilidade e multi-tenant
 
@@ -89,23 +91,37 @@ Configurações variáveis, incluindo `calendar_id`, fuso, duração/buffer de s
 
 Detalhes, riscos residuais e checklist de pré-produção: [docs/SECURITY.md](docs/SECURITY.md).
 
+## Evolução Arquitetural e Guardrails de Produção (v1.2)
+
+Após os testes de carga e segurança, a versão 1.2 introduz controles determinísticos para retenção de contexto, conteúdo de saída, custo de inferência, datas e telemetria:
+
+1. **Privacidade por Design (LGPD) — memória efêmera no Redis.** A persistência do histórico conversacional no PostgreSQL foi substituída por Redis Chat Memory com TTL de `86400` segundos (24 horas) e chave `mem:<client_id>:<chat_id>`. O prazo automático e o escopo por tenant/conversa reduzem a retenção de PII na memória conversacional. Isso não define a retenção de outros registros de negócio ou de integrações externas.
+2. **Sanitização determinística de saída — `[CORE] Sanitizar Saída`.** Uma camada em JavaScript puro fica entre o agente e as saídas WAHA/TTS. Ela intercepta vazamentos de tool calls, como `Calling ... with input: {...}`, e JSON bruto; quando não consegue produzir uma resposta segura, aplica uma contingência amigável em vez de encaminhar conteúdo técnico.
+3. **Limitação de saída e otimização de LLM.** `maxTokens = 600` limita o tamanho máximo de cada resposta, reduzindo prolixidade, latência no WhatsApp e exposição a consumo excessivo de tokens. O motor principal passou a Google Gemini Flash, com Function Calling nativo. O limite de saída complementa, mas não substitui, controles de taxa, quota e concorrência.
+4. **Engenharia de contexto temporal — `[CORE] Calendário de Referência`.** Um pré-processamento determinístico resolve referências relativas com o fuso `America/Sao_Paulo` antes da chamada ao agente. Assim, o contexto temporal não depende de inferência livre nem de uma chamada extra de API.
+5. **Observabilidade sem PII e DevSecOps CI/CD.** Incidentes operacionais são registrados em `app.system_alerts` por `app.log_alert` (`SECURITY DEFINER`); no n8n, o tratamento `On Error = Continue` impede que uma falha de telemetria interrompa o atendimento, portanto o registro não deve ser tratado como confirmação de entrega. O painel NocoDB usa o papel de menor privilégio `nocodb_viewer` e views com `security_invoker = true`. O workflow [DevSecOps CI](.github/workflows/devsecops-ci.yml) executa Gitleaks em pushes/PRs para `main` e valida sintaxe de JSON e arquivos SQL não vazios em UTF-8.
+
 ## Modelo de dados
 
-O schema `app` contém **exatamente quatro tabelas**:
+O schema `app` contém quatro tabelas de negócio e a tabela operacional de incidentes `system_alerts`:
 
 | Tabela | Campos e finalidade |
 |---|---|
 | `clients` | `id uuid PK DEFAULT gen_random_uuid()`, `name text NOT NULL`, `waha_session text NOT NULL UNIQUE`, `waha_base_url text NOT NULL`, `is_active boolean NOT NULL DEFAULT true`, `plan text NOT NULL DEFAULT 'basic'`, `created_at timestamptz NOT NULL DEFAULT now()`. Sem RLS para permitir o lookup inicial da sessão. |
-| `client_config` | `client_id uuid PK FK→clients(id) ON DELETE CASCADE`, `system_prompt text NOT NULL`, `llm_provider text NOT NULL DEFAULT 'groq'`, `llm_model text NOT NULL DEFAULT 'openai/gpt-oss-20b'`, `tts_voice text NOT NULL DEFAULT 'pf_dora'`, `respond_in_audio boolean NOT NULL DEFAULT false`, `memory_window int NOT NULL DEFAULT 12`, `settings jsonb NOT NULL DEFAULT '{}'::jsonb`. RLS `tenant_config`. |
+| `client_config` | `client_id uuid PK FK→clients(id) ON DELETE CASCADE`, `system_prompt text NOT NULL`, `llm_provider text NOT NULL DEFAULT 'groq'`, `llm_model text NOT NULL DEFAULT 'openai/gpt-oss-20b'`, `tts_voice text NOT NULL DEFAULT 'pf_dora'`, `respond_in_audio boolean NOT NULL DEFAULT false`, `memory_window int NOT NULL DEFAULT 12`, `settings jsonb NOT NULL DEFAULT '{}'::jsonb`. RLS `tenant_config`. Os defaults exibidos são os do DDL de baseline; o workflow v1.2 usa Gemini Flash como motor principal. |
 | `messages_log` | `id bigserial PK`, `client_id uuid NOT NULL FK→clients(id)`, `session text`, `chat_id text`, `msg_id text`, `direction text CHECK ('in','out')`, `kind text CHECK ('text','audio','call')`, `payload jsonb`, `created_at timestamptz DEFAULT now()`. UNIQUE `(client_id, session, msg_id)`, índice `(client_id, chat_id)` e RLS `tenant_log`. |
 | `appointments` | `id uuid PK DEFAULT gen_random_uuid()`, `client_id uuid NOT NULL FK→clients(id)`, `calendar_event_id text`, `calendar_id text NOT NULL`, `patient_name text NOT NULL`, `patient_phone text NOT NULL`, `service text`, `start_time timestamptz NOT NULL`, `end_time timestamptz NOT NULL`, `status text NOT NULL DEFAULT 'scheduled' CHECK ('scheduled','cancelled','completed','no_show')`, `source_msg_id text`, `created_at timestamptz`, `updated_at timestamptz`; RLS `tenant_appointments`; índice único parcial `idx_no_double_booking` em `(client_id, start_time)` para `status = 'scheduled'`. |
+| `system_alerts` | Telemetria operacional de incidentes, sem conteúdo conversacional ou dados pessoais; escrita controlada por `app.log_alert`. |
 
-A sequence associada é `app.messages_log_id_seq`. Há duas funções `SECURITY DEFINER` com `SET search_path = app, public`:
+A sequence associada às mensagens é `app.messages_log_id_seq`. As funções de aplicação `SECURITY DEFINER` com `SET search_path = app, public` são:
 
 - `app.get_client_config(p_client_id uuid) RETURNS TABLE (client_id uuid, system_prompt text, llm_provider text, llm_model text, tts_voice text, respond_in_audio boolean, memory_window integer, settings jsonb)`.
 - `app.create_appointment(p_client_id uuid, p_calendar_event_id text, p_calendar_id text, p_patient_name text, p_patient_phone text, p_service text, p_start_time timestamptz, p_end_time timestamptz, p_source_msg_id text) RETURNS uuid`.
+- `app.log_alert` registra incidentes operacionais em `app.system_alerts`; por ser `SECURITY DEFINER`, sua execução e os dados aceitos devem permanecer restritos e não incluir conteúdo de mensagens.
 
 O papel `n8n_app` tem `LOGIN`, não tem `SUPERUSER` nem `BYPASSRLS`; recebe `USAGE` no schema `app`, `SELECT` em `clients` e `client_config`, `SELECT/INSERT` em `messages_log`, `USAGE/SELECT` na sequence e `EXECUTE` nas funções. Não recebe acesso direto a `appointments`. Definições completas estão em [database/02_security_rls.sql](database/02_security_rls.sql).
+
+O painel de observabilidade usa o papel `nocodb_viewer` e views declaradas com `security_invoker = true`, de modo que as permissões do usuário que consulta sejam aplicadas às tabelas subjacentes.
 
 **Limite de implementação:** criação de eventos reais no Calendar foi validada; a gravação automática do atendimento em `messages_log` e do agendamento em `appointments` ainda não está integrada ao workflow e permanece P1.
 
@@ -146,7 +162,7 @@ O arquivo [database/03_seed_example.sql](database/03_seed_example.sql) é um exe
 
 ## Evidências visuais
 
-Todas as figuras visuais deste documento foram adicionadas em docs/images/ com os nomes referenciados abaixo.
+Todas as figuras visuais deste documento estão em `docs/images/`. As Figuras 1–9 são evidências históricas preservadas das etapas anteriores; as Figuras 10–13 documentam a arquitetura v1.2.
 
 ### Figura 1 — Arquitetura geral n8n e integrações
 
@@ -229,6 +245,39 @@ Essa reserva reduz a pressão de memória durante picos de Whisper + Kokoro; lim
 **Legenda técnica — Figura 9.**
 A captura registra a auditoria de baseline, com RLS desativado e nenhuma policy/índice antes das alterações, e a execução bem-sucedida dos comandos que ativam RLS, criam `tenant_appointments` e `idx_no_double_booking`.<br>
 A validação posterior em produção confirmou RLS e índice ativos; os valores `false` e `0` registram o baseline anterior à aplicação.
+
+### Figura 10 — Observabilidade operacional no NocoDB
+
+![Figura 10 — Painel NocoDB com alertas e views executivas](docs/images/09-nocodb-observability.png)
+
+**Legenda técnica — Figura 10.**
+A captura apresenta o painel administrativo NocoDB sobre os alertas operacionais e views executivas.<br>
+O acesso de consulta usa `nocodb_viewer` e views `security_invoker = true`, mantendo a aplicação das permissões do usuário às tabelas subjacentes.<br>
+A telemetria documentada não deve conter mensagens, transcrições, telefones ou outros dados pessoais.
+
+### Figura 11 — Workflow completo atualizado v1.2
+
+![Figura 11 — Workflow multimodal atualizado com memória Redis, Gemini Flash, sanitização e telemetria](docs/images/010-new_workflow.png)
+
+**Legenda técnica — Figura 11.**
+A captura registra o canvas completo do workflow v1.2, incluindo Redis Chat Memory, Google Gemini Flash, os nós determinísticos de contexto temporal e sanitização, e o tratamento de incidentes.<br>
+As evidências 1–9 permanecem como histórico das etapas anteriores do sistema.
+
+### Figura 12 — Sanitização determinística da saída
+
+![Figura 12 — Nó CORE Sanitizar Saída entre o agente e os canais de resposta](docs/images/011-sanitizar_saida.png)
+
+**Legenda técnica — Figura 12.**
+A captura detalha o nó `[CORE] Sanitizar Saída`, em JavaScript puro, no caminho entre a resposta do agente e os nós de saída WAHA/TTS.<br>
+O guardrail remove tool calls e JSON bruto e usa uma resposta de contingência quando a saída não é segura para encaminhamento.
+
+### Figura 13 — Calendário de Referência
+
+![Figura 13 — Nó CORE Calendário de Referência para contexto temporal](docs/images/012-calendario-de-referencia.png)
+
+**Legenda técnica — Figura 13.**
+A captura mostra o nó `[CORE] Calendário de Referência`, que prepara datas relativas com o fuso `America/Sao_Paulo` antes do agente.<br>
+O processamento determinístico reduz ambiguidades de calendário sem realizar chamadas adicionais de API.
 
 ### Validação de resiliência em produção
 

@@ -2,7 +2,7 @@
 
 ## Escopo e ativos
 
-O sistema processa mensagens de WhatsApp, transcrições/áudio, configuração por cliente, dados de agenda e credenciais de integração em uma implantação self-hosted. Ativos relevantes incluem identidade de tenant (`client_id`/sessão), prompts e settings, histórico conversacional/memória, dados pessoais e eventos do Google Calendar, além de credenciais WAHA, PostgreSQL, Redis, Groq e Google Service Account.
+O sistema processa mensagens de WhatsApp, transcrições/áudio, configuração por cliente, dados de agenda e credenciais de integração em uma implantação self-hosted. Ativos relevantes incluem identidade de tenant (`client_id`/sessão), prompts e settings, memória conversacional efêmera no Redis, dados pessoais e eventos do Google Calendar, telemetria operacional em `app.system_alerts`, além de credenciais WAHA, PostgreSQL, Redis, Google Gemini Flash e Google Service Account.
 
 | Ameaça | Risco | Controles existentes / estado |
 |---|---|---|
@@ -14,8 +14,13 @@ O sistema processa mensagens de WhatsApp, transcrições/áudio, configuração 
 | Prompt/tool injection e escolha maliciosa de calendário | Acesso a calendário não autorizado | `calendar_id` sempre vem do banco/config do tenant; o modelo não o controla. Validar também os argumentos de negócio antes de criar evento. |
 | Webhook forjado | Processamento e envio de mensagens não autorizadas | **P1:** HMAC/segredo no webhook ainda não implementado. Restringir rede e endpoint enquanto isso. |
 | Segredos em logs, capturas ou repositório | Comprometimento de APIs/contas | Não versionar credenciais; sanitizar prints; `.gitignore` cobre arquivos e exports sensíveis. Credenciais ficam no credential store do ambiente. |
-| Pressão de memória/OOM | OOM Killer pode interromper PostgreSQL ou o orquestrador durante inferência concorrente | VPS com 3,8 GiB de RAM e swapfile de 4 GiB ativo e persistente; a folga reduz pressão imediata, enquanto limites de container, monitoramento e controle de concorrência continuam necessários. A chave de memória inclui `client_id:chatId` e respeita janela configurada. |
+| Retenção de contexto conversacional | Histórico persiste além da finalidade ou cruza sessões/tenants | Redis Chat Memory usa TTL de 86400 segundos e chave `mem:<client_id>:<chat_id>`; a expiração reduz a retenção, mas não cobre outros registros ou cópias externas. |
+| Telemetria privilegiada ou com PII | Exposição de dados pessoais ou uso indevido de escrita privilegiada | `app.log_alert` grava incidentes em `app.system_alerts` via `SECURITY DEFINER`; manter entradas sem conteúdo de mensagens e limitar execução. O nó n8n usa `On Error = Continue`, então falha de logging não deve interromper o atendimento e pode deixar incidentes sem registro. |
+| Acesso ao painel de observabilidade | Visualização ou alteração de dados além da função administrativa | NocoDB usa `nocodb_viewer` e views com `security_invoker = true`; verificar grants das views e tabelas subjacentes e evitar credenciais administrativas na aplicação. |
+| Pressão de memória/OOM | OOM Killer pode interromper PostgreSQL ou o orquestrador durante inferência concorrente | VPS com 3,8 GiB de RAM e swapfile de 4 GiB ativo e persistente; a folga reduz pressão imediata, enquanto limites de container, monitoramento e controle de concorrência continuam necessários. A chave de memória é composta por tenant e conversa e expira após 24 horas. |
 | Repetição de webhook | Resposta ou ação de agenda duplicada | Redis `INCR` com chave composta e TTL; `messages_log` define UNIQUE composta como defesa adicional quando integrado. Redis é fail-open hoje. |
+| Abuso de tokens ou respostas excessivas | Latência, prolixidade e consumo de quota do provedor | Google Gemini Flash usa `maxTokens = 600`; esse teto limita a saída por resposta, mas não substitui rate limiting, quotas ou controles de concorrência. |
+| Vazamento de conteúdo interno do agente | Exposição de tool calls ou JSON técnico ao usuário | Nó determinístico `[CORE] Sanitizar Saída` remove padrões de tool call/JSON bruto e usa contingência segura antes dos canais WAHA/TTS. |
 | Perda de mídia ou recuperação insuficiente | Incapacidade de processar/reprocessar e perda operacional | **P1:** volume persistente WAHA `/app/.media` e backups ainda precisam ser implantados/verificados. |
 
 ## Controles implementados
@@ -24,6 +29,12 @@ O sistema processa mensagens de WhatsApp, transcrições/áudio, configuração 
 - **RLS no acesso direto:** políticas `tenant_config`, `tenant_log` e `tenant_appointments` com `client_id = current_setting('app.current_tenant', true)::uuid` restringem acessos diretos sujeitos a essas policies. `clients` fica intencionalmente sem RLS para permitir lookup inicial por sessão, antes de haver tenant context.
 - **Funções `SECURITY DEFINER` — limite importante:** `app.get_client_config` e `app.create_appointment` executam com privilégios do owner e não ficam automaticamente limitadas pelas policies RLS. Ambas recebem `p_client_id` e as definições atuais não validam a autorização do tenant dentro das funções. Como `n8n_app` tem `EXECUTE`, deve ser tratado como principal de confiança para essas chamadas; RLS fail-closed aplica-se ao acesso direto que esteja sujeito às policies, não neutraliza essa via definer.
 - **Appointments e concorrência:** `appointments` tem RLS habilitado com a policy `tenant_appointments`; `n8n_app` continua sem grants diretos na tabela. O índice único parcial `idx_no_double_booking` serializa no banco tentativas concorrentes para o mesmo `(client_id, start_time)` enquanto `status = 'scheduled'`, impedindo duplicidade exata e liberando o horário após cancelamento. Ele não detecta sobreposição de intervalos com `start_time` diferente. `create_appointment` insere via `SECURITY DEFINER`, portanto a policy não autentica automaticamente o `p_client_id` usado nessa via.
+- **Memória efêmera:** o histórico conversacional operacional fica no Redis com TTL de 86400 segundos e chave `mem:<client_id>:<chat_id>`. A expiração automática e o escopo composto reduzem retenção e colisões entre conversas; não implicam expurgo de appointments, logs de negócio, backups ou dados enviados aos provedores externos.
+- **Sanitização e limite de saída:** `[CORE] Sanitizar Saída` remove vazamentos de tool calls e JSON antes de WAHA/TTS e fornece contingência quando necessário. `maxTokens = 600` limita o tamanho da resposta Gemini Flash, mas proteção contra abuso também depende de limites de taxa, quotas e concorrência.
+- **Contexto temporal:** `[CORE] Calendário de Referência` interpreta datas relativas com `America/Sao_Paulo` antes da chamada ao modelo, sem API adicional. Validar timezone e comportamento em datas de transição/limites de calendário nos testes do workflow.
+- **Alertas operacionais:** `app.log_alert` escreve em `app.system_alerts` via `SECURITY DEFINER`. Restringir `EXECUTE`, manter a função e o owner com privilégios mínimos e aceitar apenas metadados operacionais sanitizados; não armazenar mensagem, transcrição, telefone, prompt ou conteúdo de tool. `On Error = Continue` no n8n preserva a continuidade do atendimento, mas torna o logging best-effort, não uma garantia de entrega.
+- **Painel NocoDB:** o papel `nocodb_viewer` e views `security_invoker = true` reduzem privilégios do painel e preservam a aplicação dos privilégios do usuário às tabelas subjacentes. Auditar grants diretos, evitar credenciais privilegiadas no NocoDB e manter a telemetria sem PII.
+- **DevSecOps CI/CD:** `.github/workflows/devsecops-ci.yml` executa Gitleaks em pushes e pull requests para `main`; valida JSON e confirma que arquivos SQL são não vazios e UTF-8. Esses checks complementam, mas não substituem, revisão de código, análise de permissões e testes de isolamento.
 - **SQL parametrizado:** valores fornecidos por evento/usuário devem ser bind parameters, nunca concatenação de SQL.
 - **Calendar com autoridade restrita:** o calendário alvo vem de `settings` do cliente; autorização Google é uma Service Account compartilhada apenas com o calendário apropriado. Nenhuma senha pessoal/OAuth2 de usuário é necessária.
 - **Tratamento de falhas desigual por intenção:** lookup de sessão usa `stopWorkflow` (fail-closed); Redis dedup usa `continueRegularOutput` (fail-open e, portanto, risco conhecido de duplicação se Redis falhar).
@@ -45,7 +56,7 @@ Antes de tratar as chamadas como isoladas por tenant, redesenhar e testar a auto
 
 ## LGPD e soberania de dados
 
-STT e TTS são self-hosted, reduzindo o envio de mídia de áudio a terceiros. O workflow ainda usa serviços externos de LLM (Groq) e calendário (Google); limitar conteúdo enviado, configurar credenciais por ambiente e documentar operadores/subprocessadores. Aplicar retenção mínima, controle de acesso, backups protegidos e processo de exclusão/atendimento aos titulares. Este documento não constitui parecer jurídico nem certificação LGPD.
+STT e TTS são self-hosted, reduzindo o envio de mídia de áudio a terceiros. A memória conversacional no Redis expira após 24 horas, mas isso não define a retenção de appointments, logs de negócio, backups ou dados já transmitidos. O workflow usa serviços externos de LLM (Google Gemini Flash) e calendário (Google); limitar conteúdo enviado, configurar credenciais por ambiente e documentar operadores/subprocessadores. A telemetria de incidentes deve conter somente metadados operacionais e não PII. Aplicar retenção mínima, controle de acesso, backups protegidos e processo de exclusão/atendimento aos titulares. Este documento não constitui parecer jurídico nem certificação LGPD.
 
 ## Checklist antes de produção
 
@@ -56,6 +67,12 @@ STT e TTS são self-hosted, reduzindo o envio de mídia de áudio a terceiros. O
 - [ ] Criar Error Workflow global, alertas e procedimento de resposta a incidentes.
 - [x] Configurar swapfile de 4 GiB com permissão restrita, ativação e persistência em `/etc/fstab`; a VPS tem 3,8 GiB de RAM física. O pico medido para Whisper + Kokoro + n8n foi cerca de 3,8 GB.
 - [ ] Definir e monitorar limites de RAM/CPU dos containers e concorrência de inferência; swap reduz pressão de memória, mas não garante ausência de OOM.
+- [x] Usar Redis Chat Memory com chave composta por tenant/conversa e TTL de 86400 segundos; definir retenção separada para logs, appointments e backups.
+- [x] Aplicar `[CORE] Sanitizar Saída` antes dos canais WAHA/TTS e limitar a saída do Gemini Flash a `maxTokens = 600`; manter também quotas e limites de taxa.
+- [x] Pré-processar datas relativas com `[CORE] Calendário de Referência` no fuso `America/Sao_Paulo`.
+- [x] Manter telemetria operacional sem PII em `app.system_alerts` por `app.log_alert`; restringir o uso da função privilegiada e monitorar falhas de logging best-effort.
+- [x] Restringir o painel NocoDB a `nocodb_viewer` e views `security_invoker = true`; revisar grants subjacentes.
+- [x] Executar o workflow DevSecOps CI com Gitleaks para pushes/PRs em `main` e validações de JSON/SQL.
 - [ ] Integrar e testar gravação automática em `app.messages_log` e `app.appointments` (P1); confirmar comportamento de retry/idempotência.
 - [ ] Revisar grants/RLS em ambiente equivalente, testar isolamento entre tenants e confirmar que `n8n_app` não tem privilégios implícitos extras.
 - [ ] Hardening futuro: validar autorização tenant-aware nas funções `SECURITY DEFINER` e testar chamadas com `p_client_id` de outro tenant, pois o contexto privilegiado não é validado internamente.
@@ -65,4 +82,4 @@ STT e TTS são self-hosted, reduzindo o envio de mídia de áudio a terceiros. O
 
 ## Gestão de credenciais
 
-Nunca commitar senhas, tokens WAHA/Groq, chaves de Service Account, arquivos `.env`, dumps com dados reais ou prints não sanitizados. Use placeholders nos exemplos e injete segredos pelo gerenciador de credenciais/deployment. A chave JSON da Service Account deve ficar fora do repositório e ter acesso limitado. Rotacione credenciais em caso de exposição e registre o procedimento.
+Nunca commitar senhas, tokens WAHA/Gemini, chaves de Service Account, arquivos `.env`, dumps com dados reais ou prints não sanitizados. Use placeholders nos exemplos e injete segredos pelo gerenciador de credenciais/deployment. A chave JSON da Service Account deve ficar fora do repositório e ter acesso limitado. Rotacione credenciais em caso de exposição e registre o procedimento.

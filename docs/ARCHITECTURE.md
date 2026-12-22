@@ -2,7 +2,7 @@
 
 Este documento descreve o workflow `01 - WAHA Assistente Multimodal (Núcleo)` e seus limites operacionais. A implantação é self-hosted em VPS/EasyPanel. Os nomes de serviço e versões abaixo refletem o ambiente descrito: n8n 2.21.0 (`n8n-main` e `n8n-main-runner`), PostgreSQL 16 (`postgres-db`, database `automation_db`, schema `app`), Redis 7 (`redis-queue`), WAHA Core 2026.11.1 WEBJS e Speaches em `http://speaches:8000`.
 
-## Mapa das nove zonas
+## Mapa do fluxo funcional
 
 1. **Azul — ingestão/normalização/validação:** consome eventos WAHA, extrai sessão e identificador da mensagem, resolve o tenant ativo por `waha_session = $1`, busca configuração via `app.get_client_config($1::uuid)` e monta contexto. O lookup inicial usa:
 
@@ -17,11 +17,13 @@ Este documento descreve o workflow `01 - WAHA Assistente Multimodal (Núcleo)` e
 2. **Cinza — roteamento:** áudio exige `message.any`, mídia e MIME de áudio; chamada é `call.received`; texto exige `message.any`, ausência de mídia e texto não vazio após trim. Outros eventos viram `none`.
 3. **Roxa — STT:** baixa mídia autenticada pelo WAHA usando `mediaUrl`, binário `data`, timeout 30 s, retries e ramo de erro; Speaches recebe multipart em `/v1/audio/transcriptions`, campo binário `data`, modelo `Systran/faster-whisper-base`, idioma `pt`, formato JSON e timeout 120 s.
 4. **Roxa — unificação:** texto ou transcrição são normalizados em `mensagem`, `origem` recebe `audio` ou `texto` e WAHA recebe indicação de digitação.
-5. **Verde — agente e ferramentas:** LangChain Agent combina a mensagem com prompt dinâmico (configuração, cliente, settings e data). O modelo Groq `openai/gpt-oss-20b` é selecionado pela configuração do tenant. A memória PostgreSQL usa chave `client_id:chatId` e a janela `memory_window`. Tools: `verificar_disponibilidade` e `criar_agendamento`, ambas ligadas ao Google Calendar via Google Service Account.
-6. **Amarela — resposta:** somente uma entrada originalmente de áudio e `respond_in_audio=true` gera voz: Kokoro TTS, MP3, extração em Base64 e WAHA `sendVoice` com `convert: true`. Nos demais casos usa `sendText`. URL base contextualizada pelo cliente (`waha_base_url`).
-7. **Fallback de áudio:** erro de download/STT/rota de áudio gera aviso amigável em texto.
-8. **Fallback de IA:** falha do agente resulta em mensagem amigável, sem expor erro interno.
-9. **Calls App:** WAHA Calls App recebe o evento; o fluxo rejeita a chamada e envia texto explicando o canal de atendimento.
+5. **[CORE] Calendário de Referência:** pré-processa datas relativas com `America/Sao_Paulo` antes da chamada ao agente, sem API adicional.
+6. **Verde — agente e ferramentas:** LangChain Agent combina a mensagem com prompt dinâmico (configuração, cliente, settings e data). O motor principal v1.2 é Google Gemini Flash com Function Calling nativo e `maxTokens = 600`. Redis Chat Memory usa a chave `mem:<client_id>:<chat_id>` e TTL de 86400 segundos.
+7. **[CORE] Sanitizar Saída:** JavaScript determinístico remove tool calls e JSON bruto entre o agente e as saídas WAHA/TTS; conteúdo não seguro recebe uma resposta de contingência.
+8. **Amarela — resposta:** somente uma entrada originalmente de áudio e `respond_in_audio=true` gera voz: Kokoro TTS, MP3, extração em Base64 e WAHA `sendVoice` com `convert: true`. Nos demais casos usa `sendText`. Ambas as saídas recebem conteúdo sanitizado; URL base contextualizada pelo cliente (`waha_base_url`).
+9. **Fallback de áudio:** erro de download/STT/rota de áudio gera aviso amigável em texto.
+10. **Fallback de IA:** falha do agente resulta em mensagem amigável, sem expor erro interno.
+11. **Calls App:** WAHA Calls App recebe o evento; o fluxo rejeita a chamada e envia texto explicando o canal de atendimento.
 
 ## Idempotência e persistência
 
@@ -30,6 +32,8 @@ Este documento descreve o workflow `01 - WAHA Assistente Multimodal (Núcleo)` e
 O node Redis está configurado com `onError: continueRegularOutput`: indisponibilidade do cache é **fail-open** para continuidade, então pode haver processamento duplicado durante falha/evicção do Redis. O lookup do tenant usa `stopWorkflow`: é **fail-closed**, pois não se deve responder sem identidade de cliente validada. A constraint `UNIQUE (client_id, session, msg_id)` de `app.messages_log` dá uma segunda defesa persistente quando a gravação desse log for conectada.
 
 **Limite conhecido:** o schema e a constraint existem, mas a gravação automática de eventos em `messages_log` e de agendamentos em `appointments` ainda não foi ligada ao workflow (P1).
+
+O histórico conversacional não é persistido no PostgreSQL: Redis Chat Memory mantém a conversa em `mem:<client_id>:<chat_id>` por até 24 horas. Essa expiração vale para a memória, não para mensagens, appointments, backups ou dados de provedores externos.
 
 **Concorrência de agenda:** `idx_no_double_booking` é um índice único parcial em `(client_id, start_time)` para linhas com `status = 'scheduled'`. O PostgreSQL rejeita atomicamente duas gravações concorrentes com o mesmo cliente e horário inicial; após cancelamento, o horário pode ser reutilizado. O índice não detecta intervalos que se sobrepõem quando os horários iniciais são diferentes.
 
@@ -50,6 +54,7 @@ sequenceDiagram
     S-->>N: Transcrição pt (Whisper)
     N->>A: mensagem normalizada + origem audio
     A-->>N: Resposta textual
+    N->>N: Sanitizar saída (tool calls/JSON)
     alt respond_in_audio habilitado
         N->>S: Kokoro TTS, resposta e voz pf_dora
         S-->>N: MP3
@@ -66,7 +71,7 @@ Speaches executa em `http://speaches:8000`. STT usa `Systran/faster-whisper-base
 
 ## Tools do Calendar
 
-O agente pode verificar disponibilidade e solicitar agendamentos usando Google Calendar API v3, autenticada por Google Service Account com escopo de Calendar. A Service Account precisa receber compartilhamento explícito no calendário. Não é OAuth2 pessoal nem senha compartilhada. `calendar_id` vem do `settings` persistido, não do LLM.
+O agente pode verificar disponibilidade e solicitar agendamentos usando Google Calendar API v3, autenticada por Google Service Account com escopo de Calendar. A Service Account precisa receber compartilhamento explícito no calendário. Não é OAuth2 pessoal nem senha compartilhada. `calendar_id` vem do `settings` persistido, não do LLM. `[CORE] Calendário de Referência` prepara datas relativas com `America/Sao_Paulo` antes do agente, sem uma chamada extra de API.
 
 As tools usam os argumentos estruturados definidos em n8n/LangChain e `$fromAI(...)` apenas para valores que o agente deve propor, como nome, telefone, serviço e horário. Não prefixar argumentos com `=`: esse prefixo em um `$fromAI(...)` causou HTTP 400 e foi removido. Horários devem ser ISO 8601 com offset/fuso explícito, coerentes com `timezone` do tenant. Quando argumentos ou query strings são montados em código, serializar objetos com `JSON.stringify`; codificar componentes de URL com `encodeURIComponent`, especialmente `calendar_id` que contém `@`.
 
