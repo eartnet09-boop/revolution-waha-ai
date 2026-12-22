@@ -1,5 +1,4 @@
 # Revolution WAHA AI
-
 [![DevSecOps CI](https://github.com)](https://github.com)
 
 > **Executive Summary (English)** — A self-hosted, data-driven SaaS platform for multimodal WhatsApp customer service. One n8n workflow routes multiple tenant sessions through PostgreSQL-backed configuration, Redis idempotency, local speech services, Groq and Google Calendar. Tenant-scoped policies, least-privilege database access and service-account credentials support an auditable deployment model.
