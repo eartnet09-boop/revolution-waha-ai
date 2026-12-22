@@ -1,0 +1,47 @@
+name: DevSecOps CI - Security & Syntax Gate
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  secret-scan:
+    name: Secret Scanning (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks Secret Scanner
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  validate-assets:
+    name: Validate SQL & JSON Files
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check JSON syntax
+        run: |
+          find . -name "*.json" -not -path "./.git/*" | while read -r file; do
+            echo "Validating JSON: $file"
+            python3 -m json.tool "$file" > /dev/null
+          done
+
+      - name: Check SQL files are non-empty and valid UTF-8
+        run: |
+          find . -name "*.sql" -not -path "./.git/*" | while read -r file; do
+            echo "Checking SQL file: $file"
+            test -s "$file"
+            iconv -f UTF-8 -t UTF-8 "$file" > /dev/null
+          done
