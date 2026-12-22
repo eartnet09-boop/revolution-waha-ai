@@ -1,8 +1,9 @@
 # Revolution WAHA AI
-[![DevSecOps CI](https://shields.io)](https://github.com)
+
 
 > **Executive Summary (English)** — A self-hosted, data-driven SaaS platform for multimodal WhatsApp customer service. One n8n workflow routes multiple tenant sessions through PostgreSQL-backed configuration, Redis idempotency, local speech services, Groq and Google Calendar. Tenant-scoped policies, least-privilege database access and service-account credentials support an auditable deployment model.
 
+[![DevSecOps CI](https://shields.io)](https://github.com)
 [![n8n 2.21.0](https://img.shields.io/badge/n8n-2.21.0-EA4B71)](#stack)
 [![WAHA Core 2026.11.1](https://img.shields.io/badge/WAHA_Core-2026.11.1-25D366)](#stack)
 [![Speaches](https://img.shields.io/badge/Speaches-self--hosted-5B6E9E)](#stack)
