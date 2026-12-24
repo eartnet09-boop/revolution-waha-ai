@@ -23,15 +23,81 @@ O problema operacional é crescer sem clonar workflows, misturar contexto entre 
 
 ```mermaid
 flowchart LR
-    WA[WhatsApp] <--> WH[WAHA multi-sessão]
-    WH -->|webhook| N8N[n8n workflow único]
-    N8N -->|lookup da sessão| PG[(PostgreSQL 16<br/>app)]
-    N8N -->|deduplicação e fila| R[(Redis 7)]
-    N8N -->|STT / TTS local| SP[Speaches]
-    N8N -->|Gemini Flash| G[Google Gemini]
-    N8N -->|tools de agenda| GC[Google Calendar API v3]
-    PG -.->|configuração do tenant| N8N
-    N8N -->|texto ou voz| WH
+  subgraph WAHA["WAHA Core (Multi-Sessão)"]
+    S1["Sessão default<br/>EAR Automação"]
+    S2["Sessão clinica_sorriso<br/>Clínica da Dona Maria"]
+  end
+
+  subgraph N8N["n8n Workflow Único (Data-Driven)"]
+    WH["Webhook /webhook/waha"]
+    LOOK["Lookup Cliente + Config<br/>(PostgreSQL)"]
+    CTX["[CORE] Contexto do Cliente<br/>prompt + settings + timezone"]
+    DEDUP["Redis Dedup<br/>waha:dedup:client:session:msg"]
+    ROUTER{"Router por Evento"}
+    AUDIO["STT Speaches<br/>Whisper local"]
+    AGENT["Agente de IA<br/>Gemini + Tools Calendar"]
+    SAN["[CORE] Sanitizar Saída"]
+    OUT["Saída Texto / Voz (Kokoro TTS)"]
+  end
+
+  subgraph DB["PostgreSQL automation_db (schema app)"]
+    CLI["app.clients"]
+    CFG["app.client_config (RLS)"]
+    LOG["app.messages_log"]
+    APT["app.appointments"]
+    ALT["app.system_alerts"]
+  end
+
+  subgraph REDIS["Redis 7"]
+    MEM["mem:client_id:chat_id<br/>TTL 24h (LGPD)"]
+  end
+
+  subgraph CAL["Google Calendar (Service Account)"]
+    G1["Agenda EAR (default)"]
+    G2["Agenda Clinica Sorriso<br/>(secundária @group.calendar)"]
+  end
+
+  S1 --> WH
+  S2 --> WH
+  WH --> LOOK
+  CLI --> LOOK
+  CFG --> LOOK
+  LOOK --> CTX --> DEDUP --> ROUTER
+  ROUTER -->|Áudio| AUDIO --> AGENT
+  ROUTER -->|Texto| AGENT
+  AGENT <--> MEM
+  AGENT <-->|Tools| CAL
+  G1 -.-> AGENT
+  G2 -.-> AGENT
+  AGENT --> SAN --> OUT
+  OUT --> WAHA
+  DEDUP -.-> LOG
+  AGENT -.-> APT
+```
+
+### Diagrama 2 — Resiliência, Guardrails e Telemetria Não-Bloqueante
+
+```mermaid
+flowchart LR
+  MSG["Evento WhatsApp"]
+  LOCK["Redis Dedup<br/>waha:dedup:*"]
+  AI["Agente Gemini"]
+  SAN["[CORE] Sanitizar Saída"]
+  WAHA["WAHA - Texto / Voz"]
+  ALERT["[DB] Gravação de Alerta"]
+  ALERTDB["app.system_alerts"]
+  FALLBACK["Fallback amigável"]
+
+  MSG --> LOCK
+  LOCK -->|Primeira ocorrência| AI
+  LOCK -->|Duplicada| END1["Descarta"]
+  AI -->|Resposta segura| SAN --> WAHA
+  AI -->|Falha IA| ALERT
+  SAN -->|Tool call / JSON detectado| FALLBACK --> WAHA
+  AI -->|Falha áudio| ALERT
+  ALERT -->|"SECURITY DEFINER<br/>app.log_alert"| ALERTDB
+  ALERT -->|"continueRegularOutput"| WAHA
+  ALERTDB -.->|"views security_invoker"| NOC["NocoDB / nocodb_viewer"]
 ```
 
 ### Single-tenant vs. multi-tenant data-driven
@@ -66,7 +132,7 @@ O workflow **`01 - WAHA Assistente Multimodal (Núcleo)`** organiza o processame
 3. **Roxa — Transcrição.** Baixa a mídia autenticada do WAHA, com timeout/retries e saída de erro, e envia o binário `data` em multipart para Speaches `/v1/audio/transcriptions`, modelo `Systran/faster-whisper-base`, idioma `pt`, JSON e timeout de 120 segundos.
 4. **Roxa — Unificação de entrada.** Converte texto ou transcrição em `mensagem` e define `origem: audio|texto`; sinaliza digitação no WAHA.
 5. **[CORE] Calendário de Referência.** Pré-processa datas relativas usando o fuso `America/Sao_Paulo` e acrescenta uma referência temporal determinística ao contexto, sem chamadas extras de API.
-6. **Verde — Agente de IA e tools.** LangChain Agent recebe mensagem, prompt dinâmico e contexto do tenant. O motor principal é Google Gemini Flash com Function Calling nativo e saída limitada a `maxTokens = 600`. Redis Chat Memory mantém o histórico na chave `mem:<client_id>:<chat_id>` com TTL de 86400 segundos. As tools `verificar_disponibilidade` e `criar_agendamento` acessam Google Calendar; o `calendar_id` vem sempre do banco, nunca do modelo.
+6. **Verde — Agente de IA e tools.** LangChain Agent recebe mensagem, prompt dinâmico e contexto do tenant. O modelo é selecionado dinamicamente por `llm_model` no PostgreSQL; a versão validada usa Google Gemini com `maxOutputTokens = 600`. Redis Chat Memory mantém o histórico na chave `mem:<client_id>:<chat_id>` com TTL de 86400 segundos. As tools `verificar_disponibilidade` e `criar_agendamento` acessam Google Calendar; o `calendar_id` vem sempre do banco, nunca do modelo.
 7. **[CORE] Sanitizar Saída.** Nó determinístico em JavaScript puro, entre o agente e os canais de saída, que remove texto de tool calls (`Calling ... with input: {...}`) e JSON bruto; conteúdo não seguro recebe uma resposta de contingência.
 8. **Amarela — Decisão e envio de resposta.** Apenas entrada de áudio com `respond_in_audio=true` usa TTS Speaches Kokoro, extrai MP3 em Base64 e chama WAHA `sendVoice` com `convert: true`. Os demais casos enviam `sendText`. Ambos recebem a saída sanitizada; endpoints usam o `waha_base_url` contextual.
 9. **Fallback de áudio.** Em falha na transcrição/fluxo de áudio, envia aviso amigável em texto.
@@ -97,7 +163,7 @@ Após os testes de carga e segurança, a versão 1.2 introduz controles determin
 
 1. **Privacidade por Design (LGPD) — memória efêmera no Redis.** A persistência do histórico conversacional no PostgreSQL foi substituída por Redis Chat Memory com TTL de `86400` segundos (24 horas) e chave `mem:<client_id>:<chat_id>`. O prazo automático e o escopo por tenant/conversa reduzem a retenção de PII na memória conversacional. Isso não define a retenção de outros registros de negócio ou de integrações externas.
 2. **Sanitização determinística de saída — `[CORE] Sanitizar Saída`.** Uma camada em JavaScript puro fica entre o agente e as saídas WAHA/TTS. Ela intercepta vazamentos de tool calls, como `Calling ... with input: {...}`, e JSON bruto; quando não consegue produzir uma resposta segura, aplica uma contingência amigável em vez de encaminhar conteúdo técnico.
-3. **Limitação de saída e otimização de LLM.** `maxTokens = 600` limita o tamanho máximo de cada resposta, reduzindo prolixidade, latência no WhatsApp e exposição a consumo excessivo de tokens. O motor principal passou a Google Gemini Flash, com Function Calling nativo. O limite de saída complementa, mas não substitui, controles de taxa, quota e concorrência.
+3. **Limitação de saída e migração Groq → Google Gemini.** `maxOutputTokens = 600` limita o tamanho máximo de cada resposta. A migração removeu a dependência da cota gratuita do Groq de 8.000 TPM, que causava HTTP 429 em fluxos com tool call seguido de resposta; além disso, `llama-3.3-70b-versatile` foi descontinuado. O modelo é dinâmico por tenant em `llm_model`, por exemplo `models/gemini-2.5-flash` ou `gemini-3.5-flash-lite`, conforme disponibilidade. O teto de saída complementa, mas não substitui, quota e concorrência.
 4. **Engenharia de contexto temporal — `[CORE] Calendário de Referência`.** Um pré-processamento determinístico resolve referências relativas com o fuso `America/Sao_Paulo` antes da chamada ao agente. Assim, o contexto temporal não depende de inferência livre nem de uma chamada extra de API.
 5. **Observabilidade sem PII e DevSecOps CI/CD.** Incidentes operacionais são registrados em `app.system_alerts` por `app.log_alert` (`SECURITY DEFINER`); no n8n, o tratamento `On Error = Continue` impede que uma falha de telemetria interrompa o atendimento, portanto o registro não deve ser tratado como confirmação de entrega. O painel NocoDB usa o papel de menor privilégio `nocodb_viewer` e views com `security_invoker = true`. O workflow [DevSecOps CI](.github/workflows/devsecops-ci.yml) executa Gitleaks em pushes/PRs para `main` e valida sintaxe de JSON e arquivos SQL não vazios em UTF-8.
 
@@ -169,7 +235,7 @@ Todas as figuras visuais deste documento estão em `docs/images/`. As Figuras 1�
 ![Figura 1 — Visão geral da arquitetura n8n](docs/images/01-arquitetura-n8n-overview.png)
 
 **Legenda técnica — Figura 1.**
-A captura apresenta o workflow self-hosted e suas integrações entre WAHA, n8n, PostgreSQL, Redis, Speaches, Groq e Google Calendar.<br>
+A captura apresenta o workflow self-hosted e suas integrações entre WAHA, n8n, PostgreSQL, Redis, Speaches, Google Gemini e Google Calendar.<br>
 Ela evidencia os limites entre a entrada WhatsApp, o processamento e a resposta ao usuário.<br>
 Queue Mode e persistência automática de logs permanecem fora do escopo desta evidência.
 
@@ -196,7 +262,7 @@ A restrição UNIQUE de `messages_log` complementa a deduplicação quando a gra
 ![Figura 4 — Agente de IA, ferramentas e processamento de voz](docs/images/04-agente-ia-tools-voz.png)
 
 **Legenda técnica — Figura 4.**
-A captura apresenta o agente LangChain, o modelo Groq configurado por tenant e o prompt dinâmico.<br>
+A captura apresenta o agente LangChain, o modelo Gemini configurado por tenant e o prompt dinâmico.<br>
 As tools de disponibilidade e criação de agendamento conectam o agente ao Google Calendar.<br>
 O pipeline usa Speaches local para STT/TTS, com preferência de resposta em voz configurável.<br>
 O `calendar_id` vem da configuração persistida e não é escolhido pelo modelo.
@@ -282,6 +348,45 @@ O processamento determinístico reduz ambiguidades de calendário sem realizar c
 ### Validação de resiliência em produção
 
 O teste de ponta a ponta foi validado em produção: mensagens de texto e áudio percorrem o workflow; a IA usa fallback gracioso durante pico de taxa sem perder contexto; o sistema envia resposta sintetizada em voz e cria o evento no Google Calendar via Service Account. A gravação automática desse atendimento em `messages_log` e `appointments` continua fora do workflow e permanece P1.
+
+## Validação Multi-Tenant em Produção (v1.2)
+
+Na versão v1.2, dois inquilinos operam simultaneamente no mesmo workflow n8n, sem clonagem:
+
+| Tenant validado | Sessão WAHA | Isolamento comprovado |
+|---|---|---|
+| EAR Automação | `default` | Prompt, modelo, voz, memória, settings e agenda próprios |
+| Clínica da Dona Maria | `clinica_sorriso` | Prompt, modelo, voz, memória, settings e agenda secundária próprios |
+
+O roteamento é data-driven: `waha_session` resolve `app.clients`, `app.get_client_config(uuid)` retorna o contexto do tenant e `[CORE] Contexto do Cliente` combina prompt comercial, `llm_model`, `tts_voice`, `memory_window`, `respond_in_audio` e `settings` JSONB. A agenda é selecionada por `settings.calendar_id`; o sistema usa uma agenda secundária `<TENANT_CALENDAR_ID>@group.calendar.google.com`, compartilhada com uma Google Service Account `<SERVICE_ACCOUNT_EMAIL>` com permissão **Fazer alterações nos eventos**. A lição validada em produção é concreta: usar o e-mail da agenda principal pode resultar em 404 na API do Google Calendar.
+
+### Evidências v1.2
+
+#### Figura v1.1 — Sessões WAHA simultâneas
+
+![Figura v1.1 — Sessões WAHA default e clinica_sorriso](docs/images/multitenant-waha-sessions.png)
+
+**Legenda técnica — Figura v1.1.** A captura deve mostrar as duas sessões `WORKING`, `default` e `clinica_sorriso`, no dashboard WAHA.<br>
+Cada sessão é resolvida para um `client_id` diferente antes do processamento no workflow único.<br>
+A imagem publicada deve ocultar URLs privadas, identificadores de contato e dados de sessão.
+
+#### Figura v1.2 — Continuidade da conversa da clínica
+
+![Figura v1.2 — Conversa da clínica com recuperação de contexto](docs/images/multitenant-whatsapp-clinica.png)
+
+**Legenda técnica — Figura v1.2.** A captura demonstra recuperação exata do contexto após uma pausa e a criação de um agendamento na clínica.<br>
+A memória usa `mem:<client_id>:<CHAT_ID>` no Redis com TTL de 86.400 segundos (24 horas), isolando tenant e conversa.<br>
+Ocultar telefone, nome real, foto, identificadores de contato e confirmar que a saída passou pelo guardrail antes do envio.
+
+#### Figura v1.3 — Isolamento da agenda da clínica
+
+![Figura v1.3 — Evento criado na agenda isolada da clínica](docs/images/multitenant-calendar-isolated.png)
+
+**Legenda técnica — Figura v1.3.** A captura deve mostrar o evento criado na agenda secundária da clínica pela Service Account.<br>
+O `calendar_id` vem do PostgreSQL e não é selecionado pelo modelo; o fluxo não usa o calendário principal por e-mail.<br>
+Higienizar nome do paciente, telefone, e-mail da conta, identificadores da agenda e metadados internos.
+
+As imagens v1.2 são placeholders até que os prints sanitizados sejam adicionados em `docs/images/`. As Figuras 1–13 continuam registrando as evidências anteriores da arquitetura, RLS, recursos, NocoDB e workflow.
 
 ## Credenciais e contribuição
 
