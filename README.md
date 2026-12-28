@@ -24,8 +24,8 @@ O problema operacional é crescer sem clonar workflows, misturar contexto entre 
 ```mermaid
 flowchart LR
   subgraph WAHA["WAHA Core (Multi-Sessão)"]
-    S1["Sessão default<br/>EAR Automação"]
-    S2["Sessão clinica_sorriso<br/>Clínica da Dona Maria"]
+    S1["Sessão <TENANT_A_SESSION><br/>Tenant A"]
+    S2["Sessão <TENANT_B_SESSION><br/>Tenant B"]
   end
 
   subgraph N8N["n8n Workflow Único (Data-Driven)"]
@@ -54,7 +54,7 @@ flowchart LR
 
   subgraph CAL["Google Calendar (Service Account)"]
     G1["Agenda EAR (default)"]
-    G2["Agenda Clinica Sorriso<br/>(secundária @group.calendar)"]
+    G2["Agenda secundária<br/>tenant B"]
   end
 
   S1 --> WH
@@ -167,6 +167,53 @@ Após os testes de carga e segurança, a versão 1.2 introduz controles determin
 4. **Engenharia de contexto temporal — `[CORE] Calendário de Referência`.** Um pré-processamento determinístico resolve referências relativas com o fuso `America/Sao_Paulo` antes da chamada ao agente. Assim, o contexto temporal não depende de inferência livre nem de uma chamada extra de API.
 5. **Observabilidade sem PII e DevSecOps CI/CD.** Incidentes operacionais são registrados em `app.system_alerts` por `app.log_alert` (`SECURITY DEFINER`); no n8n, o tratamento `On Error = Continue` impede que uma falha de telemetria interrompa o atendimento, portanto o registro não deve ser tratado como confirmação de entrega. O painel NocoDB usa o papel de menor privilégio `nocodb_viewer` e views com `security_invoker = true`. O workflow [DevSecOps CI](.github/workflows/devsecops-ci.yml) executa Gitleaks em pushes/PRs para `main` e valida sintaxe de JSON e arquivos SQL não vazios em UTF-8.
 
+## Evolução Arquitetural v1.3.0 — Agendamento Modular e Seguro
+
+A v1.3.0 separa a **Orquestração Multimodal** do **registro transacional na agenda**. O workflow principal `01` recebe e normaliza texto/áudio, resolve o tenant, fornece contexto governado ao agente e aplica sanitização antes da resposta. Quando é necessário criar um agendamento, o agente invoca internamente o sub-workflow `01a` por meio da tool **Workflow** do n8n. O sub-workflow valida e persiste a operação; não delega ao modelo a escolha do calendário nem das regras do tenant.
+
+### Contrato entre workflows: 12 parâmetros
+
+Os parâmetros de contexto são lidos da configuração PostgreSQL/sessão validada e permanecem imutáveis durante a conversa. Os dados operacionais são coletados com o usuário e validados antes da gravação.
+
+| Grupo | Parâmetro | Origem e responsabilidade |
+|---|---|---|
+| Contexto e governança — imutável | `client_id` | PostgreSQL; identifica o tenant autorizado |
+| Contexto e governança — imutável | `calendar_id` | PostgreSQL; agenda vinculada ao tenant |
+| Contexto e governança — imutável | `timezone` | PostgreSQL; fuso usado para interpretar o horário |
+| Contexto e governança — imutável | `slot_min` | PostgreSQL; duração-base da reserva |
+| Contexto e governança — imutável | `buffer_min` | PostgreSQL; intervalo de segurança entre reservas |
+| Contexto e governança — imutável | `reminder_min` | PostgreSQL; antecedência configurada para lembretes |
+| Contexto e governança — imutável | `chat_id` | Sessão validada; vincula a operação à conversa |
+| Atendimento — variável | `tipo_atendimento` | Conversa; serviço solicitado |
+| Atendimento — variável | `nome_cliente` | Conversa; nome fornecido para o evento |
+| Atendimento — variável | `telefone_contato` | Conversa; contato informado pelo usuário |
+| Atendimento — variável | `assunto` | Conversa; motivo/descrição do evento |
+| Atendimento — variável | `inicio` | Conversa; horário solicitado, normalizado no fuso governado |
+
+O modelo pode propor valores de atendimento, mas não pode substituir `client_id`, `calendar_id`, fuso, duração, buffer ou lembrete. O sub-workflow valida formato e coerência dos valores variáveis antes de qualquer efeito externo.
+
+### Sub-workflow 01a — cinco zonas transacionais
+
+1. **Entrada e sanitização:** valida a estrutura do payload, os tipos/campos obrigatórios e que `inicio` represente uma janela futura válida no fuso governado.
+2. **Lock atômico no Redis:** adquire trava distribuída com TTL, escopada por tenant e faixa de horário. A operação atômica evita que execuções concorrentes disputem a mesma janela; o TTL limita locks órfãos.
+3. **Auditoria de disponibilidade — Privacy by Design:** consulta a agenda em tempo real considerando duração `slot_min` e `buffer_min`. Ao agente retorna somente `id`, `status` e `transparency`; nomes e telefones de outros pacientes nunca são disponibilizados ao LLM.
+4. **Gravação idempotente:** cria o evento com `event_id` determinístico codificado em hexadecimal (base32hex), para que retries possam reconhecer a mesma operação. Conflitos HTTP 409 são tratados como conflito de agenda, não como sucesso.
+5. **Contingência padronizada:** todos os ramos retornam o mesmo formato `{ "ok": boolean, "mensagem": string }`, sem repassar detalhes internos ou dados de terceiros.
+
+### Evidências visuais v1.3.0
+
+![Workflow principal 01 — WAHA Assistente Multimodal v1.3.0](docs/images/010-new_workflow.png)
+
+**Figura — Workflow principal 01.** A captura registra a orquestração multimodal v1.3.0 e seus guardrails; a faixa de homologação nela visível foi mantida conforme autorização explícita.
+
+![Sub-workflow transacional 01a — Criar Agendamento em cinco zonas](docs/images/09-subworkflow.png)
+
+**Figura — Sub-workflow 01a.** A captura organiza visualmente a validação de entrada, o lock distribuído, a consulta de disponibilidade, a gravação idempotente e os retornos de contingência.
+
+### Retenção e capacidade operacional v1.3.0
+
+A retenção automática de execuções do n8n está limitada a 24 horas por `EXECUTIONS_DATA_MAX_AGE=24`, alinhada ao TTL de 24 horas usado para memória/estado efêmero no Redis. Esse prazo se aplica às execuções do n8n e ao estado Redis configurado, não define por si só a retenção de dados de negócio, backups ou serviços externos. A infraestrutura de produção informada para esta versão é uma VPS KVM 2 com 2 vCPUs, 8 GB de RAM e 100 GB NVMe; o uso de memória observado é de aproximadamente 37%, uma medição pontual, não um limite de capacidade.
+
 ## Modelo de dados
 
 O schema `app` contém quatro tabelas de negócio e a tabela operacional de incidentes `system_alerts`:
@@ -207,7 +254,7 @@ O arquivo [database/03_seed_example.sql](database/03_seed_example.sql) é um exe
 - `calendar_id` com caracteres como `@` precisa ser codificado com `encodeURIComponent` quando compõe uma URL.
 - `SET LOCAL` não permanece entre nodes/conexões do n8n; as funções `SECURITY DEFINER` com `search_path` explícito são o mecanismo usado para operações privilegiadas controladas.
 - Um espaço invisível no nome do campo binário (`" data"`) impediu a transcrição; o campo correto é `data`.
-- Whisper + Kokoro + n8n chegaram a cerca de 3,8 GB de RAM no pico observado. A VPS agora tem swapfile de 4 GiB persistente; limites de memória dos containers e monitoramento seguem necessários antes de escalar.
+- O perfil de produção v1.3.0 informado é VPS KVM 2 (2 vCPUs, 8 GB RAM, 100 GB NVMe), com cerca de 37% de uso de memória na medição observada. O uso varia com a concorrência; limites de containers e monitoramento continuam necessários.
 
 ## Status atual e roadmap P1
 
@@ -220,7 +267,7 @@ O arquivo [database/03_seed_example.sql](database/03_seed_example.sql) é um exe
 | Tools Calendar com Service Account e criação real de evento | Implementado e validado |
 | Schema: quatro tabelas e duas funções | Implementado e validado |
 | RLS em `client_config`, `messages_log` e `appointments`; anti-duplicidade por início | Implementado e validado em produção |
-| VPS: 3,8 GiB de RAM e swap de 4 GiB persistente | Configurado, ativo e validado |
+| VPS KVM 2: 2 vCPUs, 8 GB RAM e 100 GB NVMe; ~37% de memória observada | Perfil de produção informado na v1.3.0 |
 | Persistência automática de mensagens e agendamentos no banco | **P1 — ainda não integrada ao workflow** |
 | Volume persistente WAHA `/app/.media` | P1 |
 | HMAC/segredo no webhook, Error Workflow global, backups | P1 |
@@ -295,14 +342,14 @@ A validação real em produção confirmou entrada por texto e áudio, fallback 
 O escopo visual desta figura é a execução do workflow; os resultados de conversa e Calendar estão descritos na validação de ponta a ponta abaixo.<br>
 A imagem publicada está sanitizada para preservar nomes, telefones, URLs privadas, tokens e identificadores de conta.
 
-### Figura 8 — Swap e capacidade da VPS
+### Figura 8 — Capacidade da VPS (evidência histórica)
 
 ![Figura 8 — Swap de 4 GiB configurado e ativo na VPS](docs/images/07-configuracao_blindagem-servidor.png)
 
 **Legenda técnica — Figura 8.**
 A captura registra a criação do swapfile de 4 GiB, permissões restritas, ativação do swap e persistência configurada em `/etc/fstab`.<br>
-O comando `free -h` confirma 3,8 GiB de RAM e 4,0 GiB de swap disponíveis no momento da captura.<br>
-Essa reserva reduz a pressão de memória durante picos de Whisper + Kokoro; limites de recursos e monitoramento continuam necessários para gerenciar risco de OOM.
+A captura registra o estado histórico do servidor anterior à atualização de capacidade v1.3.0.<br>
+O perfil atual documentado é VPS KVM 2 com 2 vCPUs, 8 GB de RAM e 100 GB NVMe; a medição de aproximadamente 37% de memória é pontual e não substitui monitoramento.
 
 ### Figura 9 — Comandos de hardening de appointments
 
@@ -323,10 +370,10 @@ A telemetria documentada não deve conter mensagens, transcrições, telefones o
 
 ### Figura 11 — Workflow completo atualizado v1.2
 
-![Figura 11 — Workflow multimodal atualizado com memória Redis, Gemini Flash, sanitização e telemetria](docs/images/010-new_workflow.png)
+![Figura 11 — Workflow multimodal v1.2 com memória Redis, Gemini Flash, sanitização e telemetria](docs/images/010-new_workflow-v1.2.png)
 
 **Legenda técnica — Figura 11.**
-A captura registra o canvas completo do workflow v1.2, incluindo Redis Chat Memory, Google Gemini Flash, os nós determinísticos de contexto temporal e sanitização, e o tratamento de incidentes.<br>
+A captura registra o canvas do workflow principal v1.2, incluindo Redis Chat Memory, Google Gemini Flash, os nós determinísticos de contexto temporal e sanitização, e o tratamento de incidentes.<br>
 As evidências 1–9 permanecem como histórico das etapas anteriores do sistema.
 
 ### Figura 12 — Sanitização determinística da saída
@@ -355,18 +402,18 @@ Na versão v1.2, dois inquilinos operam simultaneamente no mesmo workflow n8n, s
 
 | Tenant validado | Sessão WAHA | Isolamento comprovado |
 |---|---|---|
-| EAR Automação | `default` | Prompt, modelo, voz, memória, settings e agenda próprios |
-| Clínica da Dona Maria | `clinica_sorriso` | Prompt, modelo, voz, memória, settings e agenda secundária próprios |
+| Tenant A | `<TENANT_A_SESSION>` | Prompt, modelo, voz, memória, settings e agenda próprios |
+| Tenant B | `<TENANT_B_SESSION>` | Prompt, modelo, voz, memória, settings e agenda próprios |
 
-O roteamento é data-driven: `waha_session` resolve `app.clients`, `app.get_client_config(uuid)` retorna o contexto do tenant e `[CORE] Contexto do Cliente` combina prompt comercial, `llm_model`, `tts_voice`, `memory_window`, `respond_in_audio` e `settings` JSONB. A agenda é selecionada por `settings.calendar_id`; o sistema usa uma agenda secundária `<TENANT_CALENDAR_ID>@group.calendar.google.com`, compartilhada com uma Google Service Account `<SERVICE_ACCOUNT_EMAIL>` com permissão **Fazer alterações nos eventos**. A lição validada em produção é concreta: usar o e-mail da agenda principal pode resultar em 404 na API do Google Calendar.
+O roteamento é data-driven: `waha_session` resolve `app.clients`, `app.get_client_config(uuid)` retorna o contexto do tenant e `[CORE] Contexto do Cliente` combina prompt, `llm_model`, `tts_voice`, `memory_window`, `respond_in_audio` e `settings` JSONB. A agenda vem de `settings.calendar_id` e é compartilhada com uma identidade de serviço configurada fora do repositório, com as permissões mínimas necessárias.
 
 ### Evidências v1.2
 
 #### Figura v1.1 — Sessões WAHA simultâneas
 
-![Figura v1.1 — Sessões WAHA default e clinica_sorriso](docs/images/multitenant-waha-sessions.png)
+![Figura v1.1 — Sessões WAHA isoladas por tenant](docs/images/multitenant-waha-sessions.png)
 
-**Legenda técnica — Figura v1.1.** A captura deve mostrar as duas sessões `WORKING`, `default` e `clinica_sorriso`, no dashboard WAHA.<br>
+**Legenda técnica — Figura v1.1.** A captura deve mostrar sessões ativas identificadas por placeholders no dashboard WAHA.<br>
 Cada sessão é resolvida para um `client_id` diferente antes do processamento no workflow único.<br>
 A imagem publicada deve ocultar URLs privadas, identificadores de contato e dados de sessão.
 
@@ -390,4 +437,4 @@ As imagens v1.2 são placeholders até que os prints sanitizados sejam adicionad
 
 ## Credenciais e contribuição
 
-Não commite credenciais, senhas, tokens, exports brutos de workflow ou dados de clientes. Use placeholders como `<STRONG_PASSWORD>`, `CLIENTE_EXEMPLO`, `SEU_DOMINIO_WAHA` e `agenda.exemplo@group.calendar.google.com`; guarde segredos no gerenciador de credenciais do ambiente. Consulte [`.gitignore`](.gitignore), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) e [docs/SECURITY.md](docs/SECURITY.md) antes de preparar artefatos operacionais.
+Não commite credenciais, senhas, tokens, exports brutos de workflow ou dados de clientes. Use placeholders genéricos como `<STRONG_PASSWORD>`, `<TENANT_ID>`, `<WAHA_BASE_URL>` e `<CALENDAR_ID>`; guarde segredos no gerenciador de credenciais do ambiente. Consulte [`.gitignore`](.gitignore), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) e [docs/SECURITY.md](docs/SECURITY.md) antes de preparar artefatos operacionais.

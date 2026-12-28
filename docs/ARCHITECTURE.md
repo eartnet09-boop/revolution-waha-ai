@@ -2,9 +2,9 @@
 
 Este documento descreve o workflow `01 - WAHA Assistente Multimodal (Núcleo)` e seus limites operacionais. A implantação é self-hosted em VPS/EasyPanel. Os nomes de serviço e versões abaixo refletem o ambiente descrito: n8n 2.21.0 (`n8n-main` e `n8n-main-runner`), PostgreSQL 16 (`postgres-db`, database `automation_db`, schema `app`), Redis 7 (`redis-queue`), WAHA Core 2026.11.1 WEBJS e Speaches em `http://speaches:8000`.
 
-## Validação Multi-Tenant v1.2
+## Validação Multi-Tenant
 
-A versão v1.2 valida dois inquilinos em produção no mesmo workflow n8n, sem clonagem: a sessão WAHA `default` atende EAR Automação e `clinica_sorriso` atende a Clínica da Dona Maria. A resolução ocorre por `waha_session -> app.clients -> app.get_client_config(uuid) -> [CORE] Contexto do Cliente`.
+A validação multi-tenant atende diferentes sessões no mesmo workflow n8n, sem clonagem. A resolução ocorre por `waha_session -> app.clients -> app.get_client_config(uuid) -> [CORE] Contexto do Cliente`; a documentação e as capturas devem usar identificadores genéricos para os tenants.
 
 O contexto carrega isoladamente `system_prompt`, `llm_model`, `tts_voice`, `memory_window`, `respond_in_audio` e `settings` JSONB. Os settings incluem `calendar_id`, `timezone`, `slot_duration_min`, `buffer_min`, `reminder_min`, `business_hours` e `service_catalog`. Nenhum desses valores é compartilhado implicitamente entre tenants.
 
@@ -34,6 +34,47 @@ sequenceDiagram
     N->>N: [CORE] Sanitizar Saída
     N-->>W: Texto ou voz isolado por tenant
 ```
+
+## Arquitetura modular v1.3.0
+
+A versão v1.3.0 separa o workflow principal `01 — Orquestração Multimodal` do sub-workflow transacional `01a — Gravação Segura na Agenda`. O fluxo principal resolve o tenant, monta o contexto governado, processa texto/áudio e sanitiza a saída. Para gravar um agendamento, aciona internamente o `01a` pela tool **Workflow** do n8n. O agente não escolhe o calendário ou as regras de negócio: esses valores são definidos pelo contexto de sessão/PostgreSQL.
+
+### Contrato de 12 parâmetros
+
+| Grupo e mutabilidade | Parâmetro | Origem / responsabilidade |
+|---|---|---|
+| Contexto e governança — imutável | `client_id` | PostgreSQL; escopo do tenant |
+| Contexto e governança — imutável | `calendar_id` | PostgreSQL; agenda do tenant |
+| Contexto e governança — imutável | `timezone` | PostgreSQL; fuso de interpretação |
+| Contexto e governança — imutável | `slot_min` | PostgreSQL; duração da reserva |
+| Contexto e governança — imutável | `buffer_min` | PostgreSQL; intervalo de segurança |
+| Contexto e governança — imutável | `reminder_min` | PostgreSQL; antecedência do lembrete |
+| Contexto e governança — imutável | `chat_id` | Sessão validada; conversa de origem |
+| Atendimento — variável | `tipo_atendimento` | Conversa; tipo de serviço solicitado |
+| Atendimento — variável | `nome_cliente` | Conversa; nome fornecido para o evento |
+| Atendimento — variável | `telefone_contato` | Conversa; contato informado |
+| Atendimento — variável | `assunto` | Conversa; motivo/descrição |
+| Atendimento — variável | `inicio` | Conversa; início solicitado, validado no fuso governado |
+
+O sub-workflow deve rejeitar payload incompleto ou incompatível com o contrato. Valores variáveis não podem sobrescrever os sete parâmetros de governança.
+
+### Zonas visuais do sub-workflow 01a
+
+1. **Entrada e sanitização:** valida estrutura, campos e tipos do payload, além de exigir uma janela temporal futura válida.
+2. **Lock atômico no Redis:** obtém trava distribuída com TTL, escopada por tenant e faixa de horário, para serializar tentativas concorrentes e evitar race conditions. O TTL permite liberar locks órfãos.
+3. **Auditoria de disponibilidade — Privacy by Design:** consulta disponibilidade em tempo real considerando duração do slot e buffer. A resposta destinada ao agente contém somente `id`, `status` e `transparency`; nomes e telefones de outros pacientes nunca são expostos ao LLM.
+4. **Gravação idempotente:** cria evento com identificador determinístico `event_id`, em hexadecimal (base32hex), e trata HTTP 409 como conflito de gravação/agenda, sem convertê-lo em sucesso.
+5. **Contrato padronizado de contingência:** todos os caminhos de sucesso, validação, conflito e erro retornam `{ "ok": boolean, "mensagem": string }`, sem detalhes internos desnecessários.
+
+### Evidência visual
+
+![Workflow principal 01 — WAHA Assistente Multimodal v1.3.0](images/010-new_workflow.png)
+
+![Sub-workflow transacional 01a — Criar Agendamento em cinco zonas](images/09-subworkflow.png)
+
+### Retenção e capacidade
+
+O n8n limita a retenção automática de execuções a 24 horas por `EXECUTIONS_DATA_MAX_AGE=24`. O prazo é alinhado ao TTL de 24 horas do Redis para memória/estado efêmero. Isso não define a retenção de dados de negócio, backups ou dados enviados a serviços externos. A infraestrutura de produção informada para v1.3.0 é VPS KVM 2 (2 vCPUs, 8 GB RAM, 100 GB NVMe), com aproximadamente 37% de uso de memória na observação reportada; esse percentual é uma medição pontual, não uma garantia de capacidade.
 
 ## Mapa do fluxo funcional
 
@@ -110,7 +151,7 @@ Speaches executa em `http://speaches:8000`. STT usa `Systran/faster-whisper-base
 
 O agente pode verificar disponibilidade e solicitar agendamentos usando Google Calendar API v3, autenticada por Google Service Account com escopo de Calendar. A Service Account precisa receber compartilhamento explícito no calendário. Não é OAuth2 pessoal nem senha compartilhada. `calendar_id` vem do `settings` persistido, não do LLM. `[CORE] Calendário de Referência` prepara datas relativas com `America/Sao_Paulo` antes do agente, sem uma chamada extra de API.
 
-Para cada tenant, a produção usa uma agenda secundária identificada por `<TENANT_CALENDAR_ID>@group.calendar.google.com`, compartilhada com `<SERVICE_ACCOUNT_EMAIL>` com permissão **Fazer alterações nos eventos**. A lição validada é não usar o e-mail da agenda principal como `calendar_id`: essa consulta gera HTTP 404 em vez de resolver a agenda secundária correta.
+Cada tenant usa um `calendar_id` próprio, compartilhado com uma identidade de serviço configurada fora do repositório e com permissões mínimas de leitura/criação. O `calendar_id` deve ser o identificador da agenda compartilhada, não uma identidade de usuário; uma configuração inadequada pode resultar em HTTP 404 na API do Google Calendar.
 
 As tools usam os argumentos estruturados definidos em n8n/LangChain e `$fromAI(...)` apenas para valores que o agente deve propor, como nome, telefone, serviço e horário. Não prefixar argumentos com `=`: esse prefixo em um `$fromAI(...)` causou HTTP 400 e foi removido. Horários devem ser ISO 8601 com offset/fuso explícito, coerentes com `timezone` do tenant. Quando argumentos ou query strings são montados em código, serializar objetos com `JSON.stringify`; codificar componentes de URL com `encodeURIComponent`, especialmente `calendar_id` que contém `@`.
 
@@ -154,7 +195,7 @@ Como hardening futuro, revisar a autorização tenant-aware dentro das funções
 
 ## Recursos e limites
 
-Speaches local (Whisper + Kokoro), n8n e WAHA consumiram em conjunto cerca de 3,8 GB de RAM no pico observado. A VPS dispõe de 3,8 GiB de RAM física e swapfile de 4 GiB com permissões restritas, ativação e persistência em `/etc/fstab`; a captura de produção confirma 4,0 GiB de swap disponível. O swap reduz a pressão de memória e a probabilidade de o OOM Killer interromper PostgreSQL ou o orquestrador durante picos simultâneos, mas é mais lento que RAM e não substitui monitoramento, limites de container nem medição de latência e concorrência antes de aumentar workers. Redis está disponível e permite futura migração a n8n Queue Mode, mas isso requer configuração e validação adicionais.
+A VPS de produção informada para v1.3.0 é KVM 2 com 2 vCPUs, 8 GB de RAM e 100 GB NVMe; a observação mais recente indica aproximadamente 37% de uso de memória. O percentual pode variar com concorrência e carga. Limites de containers e monitoramento continuam necessários antes de aumentar workers. Redis está disponível e permite futura migração a n8n Queue Mode, mas isso requer configuração e validação adicionais.
 
 ## Telemetria não-bloqueante e governança
 
